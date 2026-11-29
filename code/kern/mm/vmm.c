@@ -202,7 +202,39 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412796
+
+/* dup_mmap - 按 VMA 粒度复制地址空间
+ *
+ * 两件事要按同一个顺序做：
+ *   1. 在 to 里为每个区间建立同样的 VMA（mm_map 只登记区间，不建页映射）；
+ *   2. 用 copy_range 把该区间内已映射的页逐页复制过去。
+ * 顺序必须"先建 VMA 再拷页"：copy_range 依赖页表项本身，而 VMA 决定区间边界。
+ */
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from) {
+    assert(to != NULL && from != NULL);
+
+    bool intr_flag;
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list) {
+        struct vma_struct *vma = le2vma(le, list_link);
+        uint32_t len = vma->vm_end - vma->vm_start;
+
+        if (mm_map(to, vma->vm_start, len, vma->vm_flags, NULL) != 0) {
+            return -E_NO_MEM;
+        }
+
+        local_intr_save(intr_flag);
+        /* 普通 fork 走"真复制"路径：share = 0（false），每页分配新物理页 */
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 0);
+        local_intr_restore(intr_flag);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+    return 0;
+}
 
 
 

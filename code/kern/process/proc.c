@@ -274,17 +274,187 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412796 update copy_mm
+
+/* copy_mm - 为 fork 出来的子进程准备地址空间
+ *
+ * 内核线程（current->mm == NULL）直接置空即可，这也是 lab4 的路径；
+ * 用户进程则新建 mm、建独立的页目录，再按 VMA/页两级把父进程的地址空间复制过来。
+ * 失败回滚顺序与创建顺序相反：先撤 mm 里的映射，再释放页目录，最后释放 mm 本身。
+ */
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
+    struct mm_struct *mm = NULL;
+
+    if (current->mm == NULL) {
+        proc->mm = NULL;
+        return 0;
+    }
+
+    if ((mm = mm_create()) == NULL) {
+        return -E_NO_MEM;
+    }
+    if (setup_pgdir(mm) != 0) {
+        mm_destroy(mm);
+        return -E_NO_MEM;
+    }
+
+    lock_mm(current->mm);
+    int ret = dup_mmap(mm, current->mm);
+    unlock_mm(current->mm);
+
+    if (ret != 0) {
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return ret;
+    }
+
+    mm_count_inc(mm);
+    proc->mm = mm;
+    return 0;
+}
 
 
 
 //lab5 function2 YOUR CODE
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412796
+
+/* copy_thread 由功能模块二在 function2 区实现；这里先给出原型，
+ * 使它出现在本文件靠前的位置，避免 -Wimplicit-function-declaration 报错。 */
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
+
+/* do_fork - 创建子进程：PCB + 内核栈 + 地址空间 + 首次运行上下文 + 进程树
+ *
+ * 与 lab4 的区别只有一处关键：copy_mm 现在会真正复制用户地址空间。
+ * set_links 内部已经做了 list_add 与 nr_process++，不要再重复加。
+ */
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
+    int ret = -E_NO_FREE_PROC;
+    struct proc_struct *proc;
+
+    if (nr_process >= MAX_PROCESS) {
+        goto fork_out;
+    }
+
+    ret = -E_NO_MEM;
+    if ((proc = alloc_proc()) == NULL) {
+        goto fork_out;
+    }
+    proc->parent = current;
+    assert(current->wait_state == 0);
+
+    if (setup_kstack(proc) != 0) {
+        goto bad_fork_cleanup_proc;
+    }
+    if (copy_mm(clone_flags, proc) != 0) {
+        goto bad_fork_cleanup_kstack;
+    }
+    copy_thread(proc, stack, tf);
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        // get_pid 依赖 proc_list 与静态游标，分配与挂入必须原子
+        proc->pid = get_pid();
+        hash_proc(proc);
+        set_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    wakeup_proc(proc);
+    ret = proc->pid;
+
+fork_out:
+    return ret;
+
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+    goto fork_out;
+}
 
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2412796
+
+/* do_exit - 当前进程退出
+ *
+ * 顺序很重要：
+ *   1. 先把页表切回内核页表，再回收用户地址空间（否则回收过程可能访问到已经不存在的映射）；
+ *   2. mm 的最后一个使用者才负责 exit_mmap / put_pgdir / mm_destroy；
+ *   3. 置 PROC_ZOMBIE 并唤醒等待的父进程，最后 schedule() 让出 CPU。
+ * 内核栈不在这里释放：由父进程 do_wait 回收（do_wait 是功能模块二）。
+ */
+int
+do_exit(int error_code) {
+    if (current == idleproc) {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc) {
+        panic("initproc exit.\n");
+    }
+
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL) {
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+        write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                            (boot_pgdir_pa >> RISCV_PGSHIFT));
+        flush_tlb();
+
+        lock_mm(mm);
+        if (mm_count_dec(mm) == 0) {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        unlock_mm(mm);
+    }
+
+    current->state = PROC_ZOMBIE;
+    current->exit_code = error_code;
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        struct proc_struct *proc = current->parent;
+        if (proc->wait_state == WT_CHILD) {
+            wakeup_proc(proc);
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+    panic("do_exit will not return!! %d.\n", current->pid);
+}
+
+/* do_yield - 主动让出 CPU：只置调度标记，选谁由 schedule 决定 */
+int
+do_yield(void) {
+    current->need_resched = 1;
+    return 0;
+}
+
+/* do_kill - 请求终止指定进程：置 PF_EXITING，睡眠中的进程立即唤醒去检查 */
+int
+do_kill(int pid) {
+    struct proc_struct *proc = find_proc(pid);
+    if (proc == NULL || proc->state == PROC_ZOMBIE || proc->state == PROC_UNINIT) {
+        return -E_INVAL;
+    }
+    if (proc->flags & PF_EXITING) {
+        return -E_INVAL;
+    }
+    proc->flags |= PF_EXITING;
+    if (proc->state == PROC_SLEEPING) {
+        wakeup_proc(proc);
+    }
+    return 0;
+}
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
