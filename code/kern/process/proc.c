@@ -635,7 +635,324 @@ do_kill(int pid) {
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2410868
+//
+// ==================== 功能模块二：创建并加载第一个用户进程 ====================
+// 完整执行流：
+//   proc_init()        建 idleproc，再 kernel_thread(init_main, ...)
+//   → init_main()      建 user_main 内核线程，然后 loop do_wait 收尾
+//   → user_main()      挑一个用户程序，调 kernel_execve
+//   → kernel_execve()  do_execve 装好新映像后，跳 __trapret 模拟一次异常返回
+//   → load_icode()     解析 ELF：建 VMA、逐页装入、建用户栈、配 trapframe、切 satp
+//   → 用户态           U 态从 elf->e_entry 开始执行
+// 要点：kernel_execve 只调 do_execve 是不够的 —— 执行流仍在 S 态、sp 仍是内核栈；
+//       必须借 trapframe 走"异常返回"这条路，sstatus.SPP=0 才真正降到 U 态。
+
+/* load_icode - 解析 ELF 并把映像装进当前进程的新地址空间
+ *
+ * 前置条件：current->mm == NULL（do_execve 已回收旧地址空间）。
+ * 成功返回 0；失败按"与创建相反的顺序"回滚，且全程不改 current->mm。
+ *
+ * 三个最容易错的地方：
+ *   1. 段的每一页都要 PTE_U，否则用户态一取指就 page fault；
+ *   2. p_filesz 到 p_memsz 之间是 .bss，必须清零（testbss 专测这一点）；
+ *   3. mm->pgdir 是内核虚拟地址：建映射时传它本身，写 satp 要 PADDR()。
+ */
+static int
+load_icode(unsigned char *binary, size_t size) {
+    if (current->mm != NULL) {
+        panic("load_icode: current->mm must be empty.\n");
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm = NULL;
+    struct Page *page = NULL;
+
+    /* (1) 新建 mm 与页目录（页目录内容从内核页目录拷来，保留内核映射） */
+    if ((mm = mm_create()) == NULL) {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0) {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    /* (2) 校验 ELF 头，并确认段表没超出镜像范围 */
+    struct elfhdr *elf = (struct elfhdr *)binary;
+    if (elf->e_magic != ELF_MAGIC) {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+    if (elf->e_phoff + (uint64_t)elf->e_phnum * sizeof(struct proghdr) > (uint64_t)size) {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    /* (3) 逐个可装入段：先建 VMA，再按页复制内容 */
+    struct proghdr *ph = (struct proghdr *)(binary + elf->e_phoff);
+    struct proghdr *ph_end = ph + elf->e_phnum;
+    for (; ph < ph_end; ph++) {
+        if (ph->p_type != ELF_PT_LOAD) {
+            continue;
+        }
+        if (ph->p_filesz > ph->p_memsz) {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph->p_memsz == 0) {
+            continue;
+        }
+        if ((ret = mm_map(mm, ph->p_va, ph->p_memsz,
+                          VM_READ | VM_WRITE | VM_EXEC, NULL)) != 0) {
+            goto bad_cleanup_mmap;
+        }
+
+        uintptr_t va = ph->p_va, va_end = ph->p_va + ph->p_memsz;
+        uintptr_t src = (uintptr_t)binary + ph->p_offset;
+        uintptr_t src_end = src + ph->p_filesz;
+        for (; va < va_end; va += PGSIZE, src += PGSIZE) {
+            if ((page = alloc_page()) == NULL) {
+                ret = -E_NO_MEM;
+                goto bad_cleanup_mmap;
+            }
+            memset(page2kva(page), 0, PGSIZE);      // 页内空洞与 .bss 一起清零
+            if (src < src_end) {
+                size_t n = src_end - src;
+                if (n > PGSIZE) {
+                    n = PGSIZE;
+                }
+                memcpy(page2kva(page), (void *)src, n);
+            }
+            if (page_insert(mm->pgdir, page, va,
+                            PTE_U | PTE_W | PTE_R | PTE_X) != 0) {
+                free_page(page);
+                ret = -E_NO_MEM;
+                goto bad_cleanup_mmap;
+            }
+        }
+    }
+
+    /* (4) 用户栈：USTACKSIZE 贴在 USTACKTOP 下方，最底一页作保护区 */
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE,
+                      VM_READ | VM_WRITE | VM_STACK, NULL)) != 0) {
+        goto bad_cleanup_mmap;
+    }
+    for (uintptr_t va = USTACKTOP - USTACKSIZE; va < USTACKTOP; va += PGSIZE) {
+        if ((page = alloc_page()) == NULL) {
+            ret = -E_NO_MEM;
+            goto bad_cleanup_mmap;
+        }
+        memset(page2kva(page), 0, PGSIZE);
+        if (page_insert(mm->pgdir, page, va, PTE_U | PTE_W | PTE_R) != 0) {
+            free_page(page);
+            ret = -E_NO_MEM;
+            goto bad_cleanup_mmap;
+        }
+    }
+
+    /* (5) 配 trapframe —— 这就是稍后 __trapret / RESTORE_ALL 要恢复的现场 */
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->gpr.sp = USTACKTOP;                 // 用户栈顶
+    tf->epc = elf->e_entry;                 // 用户入口
+    tf->status = (read_csr(sstatus) & ~SSTATUS_SPP & ~SSTATUS_SIE) | SSTATUS_SPIE;
+    tf->gpr.a0 = 0;
+    tf->gpr.a1 = 0;
+
+    /* (6) 切到新页表：satp 要物理地址，映射用的 pgdir 要虚拟地址 */
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                        (current->pgdir >> RISCV_PGSHIFT));
+    flush_tlb();
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
+}
+
+/* do_execve - 用新的 ELF 映像替换当前进程的地址空间
+ *
+ * 顺序很关键：name 可能指向旧地址空间里的用户字符串，必须先把名字拷到内核栈上，
+ * 再回收旧 mm，最后 load_icode —— 顺序反了就是 use-after-free。
+ */
+int
+do_execve(const char *name, size_t len, unsigned char *binary, size_t size) {
+    struct mm_struct *mm = current->mm;
+
+    /* sys_exec 传用户指针，kernel_execve 传内核字符串（此时 mm == NULL，
+     * user_mem_check 会退回 KERN_ACCESS 检查），两种情况都能过 */
+    if (!user_mem_check(mm, (uintptr_t)name, len, 0)) {
+        return -E_INVAL;
+    }
+    if (len > PROC_NAME_LEN) {
+        len = PROC_NAME_LEN;
+    }
+    char local_name[PROC_NAME_LEN + 1];
+    memset(local_name, 0, sizeof(local_name));
+    memcpy(local_name, name, len);
+
+    if (mm != NULL) {
+        /* 先切回内核页表，再释放旧地址空间（结构与 do_exit 保持一致） */
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+        write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                            (boot_pgdir_pa >> RISCV_PGSHIFT));
+        flush_tlb();
+
+        lock_mm(mm);
+        if (mm_count_dec(mm) == 0) {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        unlock_mm(mm);
+    }
+
+    int ret = load_icode(binary, size);
+    if (ret != 0) {
+        return ret;
+    }
+    set_proc_name(current, local_name);
+    return 0;
+}
+
+/* kernel_execve - 内核线程"变身"成用户进程
+ *
+ * 只调 do_execve 的后果：映像装好了，但 CPU 还在 S 态、sp 还指着内核栈，
+ * 内核线程会继续往下跑。所以这里手动把 sp 指到 load_icode 配好的 trapframe，
+ * 跳 __trapret：RESTORE_ALL 恢复现场后 sret，而 SPP 已被清 0 → 回到 U 态。
+ * （注意返回地址 epc 已经在 tf 里，不需要再动 ra。）
+ */
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size) {
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret != 0) {
+        return ret;
+    }
+    struct trapframe *tf = current->tf;
+    __asm__ __volatile__("mv sp, %0\n\t"
+                         "j __trapret\n\t" ::"r"(tf));
+    return 0;
+}
+
+/* user_main - 决定用户态跑哪个程序
+ *
+ * make build-<prog> 会传 -DTEST=<prog> -DTESTSTART/TESTSIZE（Makefile:255），
+ * 此时走 KERNEL_EXECVE2；普通的 make qemu 走 KERNEL_EXECVE(exit)。
+ * 两个宏都在本文件上方（proc.c:623-635）定义好了。
+ */
+static int
+user_main(void *arg) {
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main execve failed.\n");
+}
+
+/* do_wait - 等待子进程退出并回收它的 PCB 与内核栈
+ *
+ * pid == 0 表示"任意子进程"，其他值只匹配该 pid；注意 -1 不是通配符，
+ * 走 find_proc(-1) == NULL 这条路返回 -E_BAD_PROC（tools/test_lab5.c:57 就验这个）。
+ * 僵尸子进程的 mm 已由它的 do_exit 回收，这里只负责内核栈 + PCB。
+ */
+int
+do_wait(int pid, int *code_store) {
+    struct mm_struct *mm = current->mm;
+    if (code_store != NULL &&
+        !user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1)) {
+        return -E_INVAL;
+    }
+
+    struct proc_struct *proc = NULL;
+    bool intr_flag, haskid;
+repeat:
+    haskid = 0;
+    if (pid != 0) {
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current) {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE) {
+                goto found;
+            }
+        }
+    } else {
+        list_entry_t *le;
+        for (le = proc_list.next; le != &proc_list; le = le->next) {
+            proc = le2proc(le, list_link);
+            if (proc->parent == current) {
+                haskid = 1;
+                if (proc->state == PROC_ZOMBIE) {
+                    goto found;
+                }
+            }
+        }
+    }
+
+    if (haskid) {
+        /* 有子进程但还没死：睡到子进程 exit 时 wakeup_proc 唤醒自己 */
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        if (current->flags & PF_EXITING) {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc) {
+        panic("do_wait: try to wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL) {
+        *code_store = proc->exit_code;
+    }
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+    put_kstack(proc);       // 内核栈由父进程回收
+    kfree(proc);
+    return 0;
+}
+
+/* init_main - 第一个内核线程：造出第一个用户进程并等它结束
+ *
+ * 函数名不能改：tools/inject.py 在它开头注入 [Test Syscall] 与 [Test Process Control]。
+ * 末尾的内存断言是自检利器：load_icode / do_execve 只要漏一页，这里立刻 assert。
+ */
+static int
+init_main(void *arg) {
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0) {
+        panic("create user_main failed.\n");
+    }
+
+    while (do_wait(0, NULL) == 0) {
+        schedule();
+    }
+
+    cprintf("all user-mode processes have quit.\n");
+    assert(initproc->cptr == NULL && initproc->yptr == NULL && initproc->optr == NULL);
+    assert(nr_process == 1);
+    assert(nr_free_pages_store == nr_free_pages());
+    assert(kernel_allocated_store == kallocated());
+    cprintf("init check memory pass.\n");
+    return 0;
+}
 
 
 
