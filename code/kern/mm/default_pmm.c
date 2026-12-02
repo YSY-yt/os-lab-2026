@@ -4,6 +4,176 @@
 #include <default_pmm.h>
 
 //lab2 请补充你在lab2中的代码
+//lab2 function2-2 2410868
+
+/* Best-Fit 物理内存分配器
+ *
+ * free_list 上每个结点是一个「连续空闲块的首个 Page」，property 记录块大小，
+ * 且整条链表按物理地址升序排列 —— 释放时的前后合并完全依赖这个顺序。
+ * alloc 时遍历全表，挑出「property >= n 且 property 最小」的块，多余的尾部
+ * 切出来重新挂回链表。
+ *
+ * 注意：free_area 在 default_pmm.h 里是 extern 声明的，这里不能写成 static。
+ */
+free_area_t free_area;
+
+#define free_list (free_area.free_list)
+#define nr_free (free_area.nr_free)
+
+static void
+best_fit_init(void)
+{
+    list_init(&free_list);
+    nr_free = 0;
+}
+
+/* 把 [base, base+n) 这段物理页初始化为一个空闲块，按地址插入链表 */
+static void
+best_fit_init_memmap(struct Page *base, size_t n)
+{
+    assert(n > 0);
+    struct Page *p = base;
+    for (; p != base + n; p++)
+    {
+        assert(PageReserved(p));
+        p->flags = p->property = 0;
+        set_page_ref(p, 0);
+    }
+    base->property = n;
+    SetPageProperty(base);
+    nr_free += n;
+
+    if (list_empty(&free_list))
+    {
+        list_add(&free_list, &(base->page_link));
+    }
+    else
+    {
+        list_entry_t *le = &free_list;
+        while ((le = list_next(le)) != &free_list)
+        {
+            struct Page *page = le2page(le, page_link);
+            if (base < page)
+            {
+                list_add_before(le, &(base->page_link));
+                break;
+            }
+            else if (list_next(le) == &free_list)
+            {
+                list_add(le, &(base->page_link));
+            }
+        }
+    }
+}
+
+static struct Page *
+best_fit_alloc_pages(size_t n)
+{
+    assert(n > 0);
+    if (n > nr_free)
+    {
+        return NULL;
+    }
+    struct Page *page = NULL;
+    list_entry_t *le = &free_list;
+    while ((le = list_next(le)) != &free_list)
+    {
+        struct Page *p = le2page(le, page_link);
+        if (p->property >= n)
+        {
+            if (page == NULL || p->property < page->property)
+            {
+                page = p;
+            }
+        }
+    }
+    if (page != NULL)
+    {
+        list_entry_t *prev = list_prev(&(page->page_link));
+        list_del(&(page->page_link));
+        if (page->property > n)
+        {
+            struct Page *p = page + n;
+            p->property = page->property - n;
+            SetPageProperty(p);
+            list_add(prev, &(p->page_link));
+        }
+        nr_free -= n;
+        ClearPageProperty(page);
+    }
+    return page;
+}
+
+static void
+best_fit_free_pages(struct Page *base, size_t n)
+{
+    assert(n > 0);
+    struct Page *p = base;
+    for (; p != base + n; p++)
+    {
+        assert(!PageReserved(p) && !PageProperty(p));
+        p->flags = 0;
+        set_page_ref(p, 0);
+    }
+    base->property = n;
+    SetPageProperty(base);
+    nr_free += n;
+
+    if (list_empty(&free_list))
+    {
+        list_add(&free_list, &(base->page_link));
+    }
+    else
+    {
+        list_entry_t *le = &free_list;
+        while ((le = list_next(le)) != &free_list)
+        {
+            struct Page *page = le2page(le, page_link);
+            if (base < page)
+            {
+                list_add_before(le, &(base->page_link));
+                break;
+            }
+            else if (list_next(le) == &free_list)
+            {
+                list_add(le, &(base->page_link));
+            }
+        }
+    }
+
+    // 与前一个空闲块合并
+    list_entry_t *le = list_prev(&(base->page_link));
+    if (le != &free_list)
+    {
+        p = le2page(le, page_link);
+        if (p + p->property == base)
+        {
+            p->property += base->property;
+            ClearPageProperty(base);
+            list_del(&(base->page_link));
+            base = p;
+        }
+    }
+
+    // 与后一个空闲块合并
+    le = list_next(&(base->page_link));
+    if (le != &free_list)
+    {
+        p = le2page(le, page_link);
+        if (base + base->property == p)
+        {
+            base->property += p->property;
+            ClearPageProperty(p);
+            list_del(&(p->page_link));
+        }
+    }
+}
+
+static size_t
+best_fit_nr_free_pages(void)
+{
+    return nr_free;
+}
 
 static void
 basic_check(void)
@@ -124,4 +294,14 @@ default_check(void)
     assert(count == 0);
     assert(total == 0);
 }
+
+const struct pmm_manager default_pmm_manager = {
+    .name = "default_pmm_manager",
+    .init = best_fit_init,
+    .init_memmap = best_fit_init_memmap,
+    .alloc_pages = best_fit_alloc_pages,
+    .free_pages = best_fit_free_pages,
+    .nr_free_pages = best_fit_nr_free_pages,
+    .check = default_check,
+};
 
