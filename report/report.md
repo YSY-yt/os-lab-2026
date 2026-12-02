@@ -42,7 +42,7 @@
 |------|------------|---------|------|
 | 2412796-杨斯源 | 待填写 | 待填写 | |
 | 2413628-黄乐仁 | 待填写 | 待填写 | |
-| 2410868-孙锘梵 | 待填写 | 待填写 | |
+| 2410868-孙锘梵 | DeepSeek Harness | DeepSeek v4.1-Flash | |
 
 **运行环境：**
 
@@ -152,7 +152,37 @@ static int load_icode(unsigned char *binary, size_t size);
 int do_wait(int pid, int *code_store);
 ```
 
-**功能说明：** > **待填写（负责人：孙锘梵）**
+**功能说明：**
+
+本模块负责把 lab4 的「内核线程」推进到「用户进程」：内核启动时由 `proc_init()` 创建 0 号 `idleproc`，并派生 1 号内核线程 `initproc`；`initproc` 的 `init_main()` 再派生内核线程 `user_main`，由它调用 `kernel_execve()` 把自身"改造"成用户进程，执行内嵌在内核镜像里的用户程序；所有用户进程退出后，`init_main()` 等待并回收它们，最后做一次内存自检。整条链路为：
+
+```text
+proc_init() → kernel_thread(init_main) → init_main()
+           → kernel_thread(user_main) → user_main() → kernel_execve()
+           → do_execve() → load_icode() → __trapret → sret
+           → 用户程序 main() … exit() → do_exit() → do_wait() 回收
+           → "all user-mode processes have quit." → "init check memory pass."
+```
+
+七个函数的分工与关键点（`user_main` 只负责一次 `kernel_execve()` 调用，并入 `init_main` 一行说明；`alloc_proc` / `kernel_thread` 为 lab4 补回的底层设施）：
+
+| 函数 | 职责 | 关键点 |
+|---|---|---|
+| `alloc_proc()` | 分配并初始化 PCB | lab5 新增字段初值：`mm=NULL`、`tf=NULL`、`pgdir=boot_pgdir_pa`、`exit_code/wait_state=0`、`cptr=yptr=optr=NULL` |
+| `kernel_thread()` | 构造内核线程入口 | 栈上 trapframe：`s0=fn`、`s1=arg`、`epc=kernel_thread_entry`、`status` 置 SPP/SPIE 清 SIE，再交 `do_fork` |
+| `load_icode()` | 把 ELF 装入新地址空间 | 逐段 `mm_map` + 逐页映射（**必须带 `PTE_U`**）；建用户栈；写 satp（`PADDR(mm->pgdir)`）；填 trapframe 三要素 |
+| `do_execve()` | 换掉当前进程的映像 | 先 `user_mem_check` 校验名字、**先把名字拷到栈上**，再销毁旧 `mm`，最后 `load_icode` |
+| `kernel_execve()` | 完成 S 态→U 态跨越 | 不能 `return`，必须手工 `mv sp, tf` 后 `j __trapret` |
+| `do_wait()` | 等待并回收子进程 | 「扫描—睡眠—重扫」循环；无子进程立即 `-E_BAD_PROC`；只回收内核栈与 PCB（`mm` 由 `do_exit` 回收） |
+| `init_main()` | 第一个内核线程主函数 | 派生 `user_main`，循环 `do_wait(0, NULL)`，退出前用 `assert` 校验进程数与内存无泄漏 |
+
+本模块的三个关键设计点：
+
+1. **trapframe 是「内核线程 → 用户进程」的唯一通道。** `load_icode` 不改写 `proc->tf` 之外的东西，用户态的第一条指令地址、用户栈、返回后的特权级全部由 `tf->epc` / `tf->gpr.sp` / `tf->status` 决定；`kernel_execve` 只是把这个 trapframe "交给" `__trapret`。这也是本模块与部分一（`RESTORE_ALL`）的接口契约：进入 `__trapret` 时 `sp` 必须指向 trapframe。
+2. **页表切换必须在陷阱返回之前完成。** `load_icode` 末尾把 satp 写成 `(SATP_MODE_SV39 << 60) | (PADDR(mm->pgdir) >> RISCV_PGSHIFT)` 并 `flush_tlb()`；如果漏掉 `PADDR`（直接写内核虚拟地址）或漏掉 `flush_tlb`，用户态取指会立刻页错误。
+3. **"销毁旧地址空间"与"读取用户传入的名字"存在时序冲突。** `do_execve` 的 `name` 通常指向用户栈，若先 `mm_destroy` 再 `set_proc_name` 就会读到已释放的页；正确顺序是"校验 → 拷贝到内核栈 → 销毁 → 装入 → 命名"。
+
+此外，`init_main()` 末尾的四条断言（`initproc->cptr/yptr/optr` 为空、`nr_process == 1`、`nr_free_pages()` 回到初值、`kallocated()` 回到初值）是本模块的"自证清白"手段：它们不检查功能是否正确，而是检查有没有泄漏——只要 `do_wait` 少回收一个 PCB、内核栈或页表页，断言就会 panic。
 
 **注意事项（指导书原文要点）：**
 
@@ -163,12 +193,432 @@ int do_wait(int pid, int *code_store);
 
 **验收标准：**
 
-- `[Test Process Create] PASS`
-- `kernel_execve: pid = 2, name = "..."` 与 `init check memory pass.` 出现
+- **7 分项**（`code/tools/grade.sh:341-369` 中 `run_test` 的正则）：13 个用户程序的输出里都必须同时出现 `kernel_execve: pid = 2, name = "<prog>".` 与 `init check memory pass.`——前者证明 `user_main` 成功 exec 并进入用户态，后者证明 `init_main` 末尾四条断言全部通过（无进程、内核栈、页或 kmalloc 泄漏）。
+- **3 分项**（`default_check` 的固定标记）：`[Test Process Create] PASS`（本模块主指标）、`[Test Syscall] PASS`、`[Test Process Control] PASS`，以及 lab2/lab3 的 `check_alloc_page() succeeded!`、`check_pgdir() succeeded!`、`check_boot_pgdir() succeeded!`、`check_vma_struct() succeeded!`、`check_vmm() succeeded.`、`++ setup timer interrupts`（这些同时充当回归保护）。
+- 运行方式：`make grade`，末行汇总为 `Total Score`；用户态出错只能由 `[user panic]` 之类信息体现，**不能把内核 panic 出来**（`! - 'user panic at .*'`）。
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第二节，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：孙锘梵）**
+#### 提示词 0：更新 `alloc_proc()` 与 `kernel_thread()`
+
+> 在 lab4 的基础上，为 lab5 的字段（`exit_code` / `wait_state` / 进程树指针）和用户进程创建做准备。
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `code/kern/process/proc.c`，完成两个函数：
+
+- `alloc_proc()`：在 lab4 版本的基础上补齐 lab5 新增的进程控制块字段（地址空间、trapframe、退出码、等待状态、进程树指针）；
+- `kernel_thread()`：为内核线程构造初始 trapframe，并借道 `do_fork()` 让新线程第一次被调度时从 `kernel_thread_entry` 开始执行。
+
+这两个函数是"进程创建"的底层设施：前者决定 PCB 的初始状态，后者决定新线程的入口与特权级。修改范围仅限这两个函数。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留 lab4 已有的实现与注释，保留 `//lab4 function2`、`//lab5 function2` 等署名标记，只在对应位置补全或更新。**不要修改** `copy_thread()`、`do_fork()`（属于另一模块），也不要改动 `struct proc_struct` 的定义。
+
+**输出要求**：直接进行文件操作。使用下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 提供的信息，以工程真实代码为准，不要引入与本任务无关的功能。
+
+[RELY]
+
+```c
+// 进程结构体（kern/process/proc.h:42-61）
+struct proc_struct {
+    enum proc_state state; int pid; int runs; uintptr_t kstack;
+    volatile bool need_resched; struct proc_struct *parent;
+    struct mm_struct *mm; struct context context; struct trapframe *tf;
+    uintptr_t pgdir; uint32_t flags; char name[PROC_NAME_LEN + 1];
+    list_entry_t list_link; list_entry_t hash_link;
+    int exit_code; uint32_t wait_state;
+    struct proc_struct *cptr, *yptr, *optr;   // 子/兄弟/较年轻兄弟
+};
+
+// 状态与常量（proc.h:12-15, :36, :63）
+// enum proc_state: PROC_UNINIT, PROC_SLEEPING, PROC_RUNNABLE, PROC_ZOMBIE
+#define PROC_NAME_LEN 15
+#define PF_EXITING 0x00000001
+
+// 内核栈（kern/mm/memlayout.h:60-61）
+#define KSTACKPAGE 2
+#define KSTACKSIZE (2 * PGSIZE)
+
+// 内核页表根（kern/mm/pmm.h:29）
+extern uintptr_t boot_pgdir_pa;
+
+// 已声明但本次不实现的接口（proc.h:82）
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+#define CLONE_VM 0x00000100      // libs/unistd.h:25
+
+// trapframe（kern/trap/trap.h:42-49）
+struct trapframe { struct pushregs gpr; uintptr_t status; uintptr_t epc; uintptr_t tval; uintptr_t cause; };
+// pushregs 含 s0(x8)/s1(x9)/a0(x10)/a1(x11)
+
+// CSR 与入口符号（libs/riscv.h:46-49, :210, :214）
+#define SSTATUS_SIE  0x2
+#define SSTATUS_SPIE 0x20
+#define SSTATUS_SPP  0x100
+read_csr(sstatus)
+kernel_thread_entry   // entry.S：a0←s0=函数地址，a1←s1=参数，jalr 跳过去
+forkret               // switch.S：从 context 切回 __trapret
+```
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+static struct proc_struct *alloc_proc(void);            // 补齐 lab5 字段
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+```
+
+你可以根据需要添加：`static` 辅助函数、模块内部宏定义。不得修改上述签名，也不得改动 `copy_thread()` / `do_fork()` 的语义。
+
+[SPECIFICATION]
+
+## alloc_proc
+
+**Pre-Condition**:
+
+- 由 `proc_init()` 与 `kernel_thread()` 间接调用，此时物理页分配器与 `kmalloc` 已可用；
+- 无需持锁（PCB 尚未挂入任何链表）。
+
+**Post-Condition**:
+
+- 返回一块已整体清零的 PCB；
+- `state = PROC_UNINIT`、`pid = -1`、`parent = NULL`、`kstack = 0`、`runs = 0`、`need_resched = 0`；
+- lab5 新增字段处于"未绑定"初值：`mm = NULL`、`tf = NULL`、`pgdir = boot_pgdir_pa`、`exit_code = 0`、`wait_state = 0`、`cptr = yptr = optr = NULL`。
+
+**Case 1（正常）**：`kmalloc` 成功 → 对整块 PCB 清零 → 逐字段赋初值 → 返回指针。
+
+**Case 2（内存不足）**：`kmalloc` 返回 NULL → 直接返回 NULL，不 panic、不做部分初始化。
+
+**Requirements**:
+
+- 不在此分配 pid：pid 由 `get_pid()` 在 PCB 入表时分配（见 `do_fork`），此处保持 `-1`；
+- `pgdir` 必须存放内核页表根的**物理地址**（`boot_pgdir_pa`），因为调度时直接写入 satp。
+
+## kernel_thread
+
+**Pre-Condition**:
+
+- 调用者运行在 S 态内核栈上，`fn != NULL`；
+- `kernel_thread_entry`、`forkret` 两个汇编标签可用。
+
+**Post-Condition**:
+
+- 成功：返回子线程 pid（>0），子线程处于 `PROC_RUNNABLE`；
+- 子线程首次被调度时从 `kernel_thread_entry` 开始执行，`a1 = arg`（由 entry 转入时 a0 取 s0、a1 取 s1）；
+- 当前线程继续执行，返回值即子线程 pid。
+
+**Case 1（创建成功）**：在栈上构造 trapframe 并清零 → `gpr.s0 = fn`、`gpr.s1 = arg`、`epc = kernel_thread_entry`、`status = (读 sstatus | SPP | SPIE) & ~SIE` → 调用 `do_fork(clone_flags, 0, &tf)`，把返回值原样透传。
+
+**Case 2（do_fork 失败）**：把负错误码返回给调用者；trapframe 位于栈上，无需额外清理。
+
+**Requirements**:
+
+- 不能直接调用 `fn(arg)`：新线程必须经 `forkret → __trapret → kernel_thread_entry` 建立自己的上下文；
+- `SPP = 1` 保证 `sret` 后仍在内核态，`SPIE = 1` 决定 `sret` 后开中断，`sret` 之前保持关中断；
+- `tf` 是栈上局部变量，`do_fork` 内的 `copy_thread` 会把它拷贝进子进程的内核栈顶，因此不能传全局变量。
+````
+
+#### 提示词 1：实现 `init_main()` / `user_main()` 与 `do_execve()` / `load_icode()`
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `code/kern/process/proc.c`，实现"把 ELF 映像装入一个新的用户地址空间，并让内核线程切换到用户态执行"这一整组功能，共四个函数：
+
+- `load_icode()`：解析内存中的 ELF 映像，为新地址空间建立代码段/数据段/用户栈映射，填好 trapframe，并切换到新页表；
+- `do_execve()`：回收当前进程的旧地址空间，调用 `load_icode()` 装入新映像，并更新进程名；
+- `user_main()`：内核线程入口，调用 `kernel_execve()` 执行第一个用户程序；
+- `init_main()`：1 号内核线程 `initproc` 的主函数，创建 `user_main` 线程并回收所有已退出的用户进程，最后做内存自检。
+
+四个函数构成一条完整链路（`init_main → kernel_thread(user_main) → kernel_execve → do_execve → load_icode`），必须一起交付。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。新函数写在 `proc.c` 末尾 `//lab5 function2 YOUR CODE` 标记处，`init_main()` 用文件前部已有的前向声明。**不要修改** `do_fork()`、`copy_mm()`、`do_exit()`（属于另一模块），也不要改动 `setup_pgdir()` / `put_pgdir()` 两个已有的 static 辅助函数。
+
+**输出要求**：直接进行文件操作。使用下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 提供的信息，以工程真实代码为准，不要引入与本任务无关的功能。
+
+[RELY]
+
+```c
+// ELF 结构（libs/elf.h）
+#define ELF_MAGIC 0x464C457FU
+struct elfhdr { uint32_t e_magic; uint16_t e_type, e_machine; uint32_t e_version;
+                uint64_t e_entry, e_phoff, e_shoff; uint32_t e_flags;
+                uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; };
+struct proghdr { uint32_t p_type, p_flags; uint64_t p_offset, p_va, p_pa, p_filesz, p_memsz, p_align; };
+#define ELF_PT_LOAD 1
+
+// 地址空间管理（kern/mm/vmm.h）
+struct mm_struct *mm_create(void);
+void mm_destroy(struct mm_struct *mm);
+int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
+           struct vma_struct **vma_store);
+void exit_mmap(struct mm_struct *mm);
+#define VM_READ  0x1
+#define VM_WRITE 0x2
+#define VM_EXEC  0x4
+#define VM_STACK 0x8
+// proc.c 内部已有的 static 辅助函数
+static int  setup_pgdir(struct mm_struct *mm);   // proc.c:397
+static void put_pgdir(struct mm_struct *mm);     // proc.c:413
+
+// 物理页与页表（kern/mm/pmm.h, kern/mm/mmu.h）
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
+struct Page *alloc_pages(size_t n);  void free_page(struct Page *page);
+#define PADDR(kva) ...               // pmm.h:59，kva < KERNBASE 时 panic
+#define KADDR(pa)  ...               // pmm.h:73  工程里没有 kva2pa 函数
+extern uintptr_t boot_pgdir_pa;      // pmm.h:29
+size_t nr_free_pages(void);  size_t kallocated(void);   // kmalloc.c:217
+#define PTE_R 0x002   // mmu.h:74-77
+#define PTE_W 0x004
+#define PTE_X 0x008
+#define PTE_U 0x010
+#define PTE_V 0x001
+
+// 用户地址空间布局（kern/mm/memlayout.h:63-66）
+#define USERTOP     0x80000000
+#define USTACKTOP   USERTOP
+#define USTACKSIZE  (USTACKPAGE * PGSIZE)
+#define PGSIZE 4096
+
+// trapframe 与 CSR（kern/trap/trap.h:42-49, libs/riscv.h:46-49, :140, :203）
+struct trapframe { struct pushregs gpr; uintptr_t status, epc, tval, cause; };
+#define SSTATUS_SIE 0x2
+#define SSTATUS_SPIE 0x20
+#define SSTATUS_SPP 0x100
+#define SATP_MODE_SV39 8
+#define RISCV_PGSHIFT 12
+void flush_tlb(void);  read_csr(sstatus)  // riscv.h
+
+// 进程相关（kern/process/proc.h:36, :77, :85; proc.c:623-635）
+#define PROC_NAME_LEN 15
+char *set_proc_name(struct proc_struct *proc, const char *name);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+#define KERNEL_EXECVE(x) ...                     // 用内嵌的 _binary_obj___user_##x##_out_start 调用 kernel_execve
+#define KERNEL_EXECVE2(x, xstart, xsize) ...     // 供 make grade 的 -DTEST 使用
+// Makefile:255 传入 -DTEST=$* -DTESTSTART=_binary_obj___user_$*_out_start -DTESTSIZE=_binary_obj___user_$*_out_size
+
+// 当前进程
+struct proc_struct *current;   // 由 sched.c 维护，proc.c 内直接可用
+```
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+static int load_icode(unsigned char *binary, size_t size);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static void user_main(void *arg);
+static int init_main(void *arg);
+```
+
+你可以根据需要添加 `static` 辅助函数、模块内部宏定义。不得修改上述签名；`load_icode` / `user_main` / `init_main` 建议保持 `static`。
+
+[SPECIFICATION]
+
+## load_icode
+
+**Pre-Condition**:
+
+- `current->mm == NULL`（`do_execve` 已保证旧地址空间已释放）；
+- `binary` 指向内核可访问的内存（用户程序经 `objcopy -S -O binary` 内嵌进内核镜像）。
+
+**Post-Condition**:
+
+- 成功：`current->mm` 指向新 `mm_struct`，新页表包含代码段、数据段与用户栈的映射，satp 已切到新页表，`current->pgdir` 为新页表的物理地址；
+- `current->tf` 三要素就绪：`epc = e_entry`、`gpr.sp = USTACKTOP`、`status` 清 `SPP` / 置 `SPIE` / 清 `SIE`；
+- 失败：所有已分配资源（页、页表、mm_struct）被回收，返回负错误码，`current->mm` 仍为 NULL，satp 保持 `boot_pgdir_pa`。
+
+**Case 1（正常）**：校验 ELF 头 → `mm_create` + `setup_pgdir` → 遍历程序头，对 `p_type == ELF_PT_LOAD` 的段调用 `mm_map`，逐页 `alloc_pages` → 清零 → 拷贝文件内有效部分 → `page_insert(..., PTE_U|PTE_W|PTE_R|PTE_X)` → 映射用户栈并逐页填页 → 写 satp + `flush_tlb` → 填 trapframe → 返回 0。
+
+**Case 2（ELF 非法）**：`e_magic != ELF_MAGIC`，或 `e_phoff + e_phnum * sizeof(proghdr) > size` → 走已创建 mm 的回收路径，返回 `-E_INVAL`。
+
+**Case 3（内存不足）**：`mm_create` / `setup_pgdir` / `alloc_pages` / `page_insert` 任一失败 → 按逆序回收，返回 `-E_NO_MEM`。
+
+**Requirements**:
+
+- 每个用户页的 PTE 必须带 `PTE_U`，否则 U 态取指/访存会 fault；
+- `p_memsz > p_filesz` 的 bss 部分必须为 0（不能残留上一进程数据）；
+- satp 写入格式为 `(SATP_MODE_SV39 << 60) | (PADDR(mm->pgdir) >> RISCV_PGSHIFT)`，且必须在 `flush_tlb()` 之前完成；
+- 失败路径不得留下"半成品"的 `current->mm`。
+
+## do_execve
+
+**Pre-Condition**:
+
+- `current` 为当前进程；`name` 长度 `len`，`name` 可位于用户地址空间；
+- `binary`/`size` 描述的 ELF 已在内核内存中。
+
+**Post-Condition**:
+
+- 成功：旧地址空间已释放，`current` 装入新 ELF，进程名更新为 `name`（截断到 `PROC_NAME_LEN`），`tf` 就绪，返回 0；
+- 失败：旧地址空间保持不变（不得先销毁再失败），返回负错误码。
+
+**Case 1（`current->mm == NULL`，内核线程首次 exec）**：跳过旧地址空间回收，直接 `load_icode()`。
+
+**Case 2（有旧地址空间）**：校验 `name` 的用户内存权限 → **先把名字拷贝到本地缓冲** → 锁旧 mm、减少引用计数、把 satp 切回 `boot_pgdir_pa` → `exit_mmap` / `put_pgdir` / `mm_destroy` → `load_icode()` → `set_proc_name()`。
+
+**Case 3（`name` 非法）**：返回 `-E_INVAL`，不修改 mm。
+
+**Requirements**:
+
+- **时序要求**：`name` 指针可能指向即将被销毁的用户地址空间，必须先拷贝再销毁；
+- 销毁旧 mm 之前必须把 satp 切回内核页表，否则内核会继续使用已被回收的页表；
+- mm 的引用计数由锁机制维护，不能绕过计数直接释放。
+
+## user_main
+
+**Pre-Condition**: 由 `kernel_thread()` 创建的内核线程，`arg` 未使用。
+
+**Post-Condition**: 永不正常返回；`execve` 失败时 panic。
+
+**Case 1（编译时定义了 `TEST`）**：调用 `KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)`。
+
+**Case 2（未定义 `TEST`）**：调用 `KERNEL_EXECVE(exit)`。
+
+**Requirements**: `TEST` 宏参数必须与 Makefile 中生成的用户程序名一致；两种路径最终都要落到 `kernel_execve()`。
+
+## init_main
+
+**Pre-Condition**: 1 号内核线程（`initproc`），由 `proc_init()` 创建；内存管理已就绪。
+
+**Post-Condition**: 所有用户进程退出并被回收后返回 0；返回时进程链表只剩 `idleproc`。
+
+**Case 1（正常）**：记录 `nr_free_pages()` 与 `kallocated()` 的初值 → `kernel_thread(user_main, NULL, 0)`（pid ≤ 0 则 panic）→ 循环 `do_wait(0, NULL)` 直到返回负值 → 断言 `initproc` 无子进程、`nr_process == 1`、页数与 kmalloc 字节数回到初值 → 打印自检通过信息 → 返回 0。
+
+**Case 2（`user_main` 创建失败）**：panic，不继续执行。
+
+**Requirements**: 内存与进程数自检必须用 `assert` 表达（这是 lab5 的评分自检点之一），不得静默跳过。
+````
+
+#### 提示词 2：实现 `kernel_execve()` 与 `do_wait()`
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `code/kern/process/proc.c`，实现两个函数：
+
+- `kernel_execve()`：在 S 态完成"装入新映像 + 跳到用户态"的最后一步跨越，不返回调用者；
+- `do_wait()`：父进程等待并回收已退出的子进程，负责释放子进程的内核栈与 PCB。
+
+这两个函数一头一尾：`kernel_execve()` 是进入用户态的唯一出口，`do_wait()` 是用户进程生命周期的终点。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。新代码写在 `proc.c` 末尾 `//lab5 function2 YOUR CODE` 标记处；**不要修改** `do_exit()`、`schedule()`、`RESTORE_ALL`（属于其他模块），也不要在 `do_wait()` 里重复回收 mm（`mm` 由子进程 `do_exit()` 中的 `exit_mmap()` 负责）。
+
+**输出要求**：直接进行文件操作。使用下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 提供的信息，以工程真实代码为准，不要引入与本任务无关的功能。
+
+[RELY]
+
+```c
+// trapframe 与陷阱返回（kern/trap/trap.h:42-49, kern/trap/trapentry.S:80）
+struct trapframe { struct pushregs gpr; uintptr_t status, epc, tval, cause; };
+// __trapret 是 trapentry.S 中带 .globl 的汇编标签，RESTORE_ALL 由另一模块扩展为：
+// 从 sp 指向的 trapframe 恢复全部寄存器，最后恢复用户 sp 并 sret
+
+// 错误码（libs/error.h:6, :13）
+#define E_BAD_PROC 2    // 返回值取负
+#define E_KILLED   9
+
+// 状态与等待（kern/process/proc.h:12-15, :63-66）
+// PROC_SLEEPING / PROC_ZOMBIE / PF_EXITING = 0x1（proc.h:12-15, :63）
+#define WT_INTERRUPTED 0x80000000
+#define WT_CHILD (0x00000001 | WT_INTERRUPTED)
+
+// 进程管理与调度（proc.c 内部已有，proc.h:73-86）
+struct proc_struct *find_proc(int pid);
+static void unhash_proc(struct proc_struct *proc);    // proc.c:328
+static void remove_links(struct proc_struct *proc);   // proc.c:244
+static void put_kstack(struct proc_struct *proc);      // proc.c:389
+void do_exit(int error_code);  void schedule(void);
+#define le2proc(le, member) to_struct((le), struct proc_struct, member)
+list_entry_t proc_list;   // 全局进程链表
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+
+// 用户内存校验（vmm.h:62）
+bool user_mem_check(struct mm_struct *mm, uintptr_t start, size_t len, bool write);
+
+// 中断保护（kern/sync/sync.h）
+bool local_intr_save(intr_flag_t *flag);  void local_intr_restore(intr_flag_t flag);
+
+// 测试期望（code/tools/test_lab5.c:50-58）
+// init_main 一进入就调用 do_wait(-1, NULL)，必须立即返回负值（-E_BAD_PROC），不能睡眠
+```
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_wait(int pid, int *code_store);
+```
+
+你可以添加 `static` 辅助函数；不得修改上述签名，也不得让 `kernel_execve()` 以普通 `return` 回到调用者。
+
+[SPECIFICATION]
+
+## kernel_execve
+
+**Pre-Condition**:
+
+- 当前进程刚通过 `do_execve()` 成功装入新映像，`current->tf` 已就绪；
+- 调用者运行在 S 态。
+
+**Post-Condition**:
+
+- 不返回到调用者：控制流经 `__trapret` 进入 U 态，从 `tf->epc` 开始执行，用户栈为 `tf->gpr.sp`，`sstatus` 中 `SPP = 0`、`SPIE = 1`。
+
+**Case 1（成功）**：`do_execve(...) == 0` → 用内联汇编把 `sp` 置为 `current->tf` 并 `j __trapret`，此后不再返回。
+
+**Case 2（`do_execve` 失败）**：把负错误码作为返回值返回（此时进程仍是内核线程，可以安全返回）。
+
+**Requirements**:
+
+- 不能用 `return` 回到调用者：执行流仍在 S 态，必须手工构造"从陷阱返回"的现场；
+- 必须跳转到 `trapentry.S` 的 `__trapret` 标签，而不是自己另写一套恢复逻辑；
+- 进入 `__trapret` 时 `sp` 必须指向待恢复的 trapframe（RESTORE_ALL 依赖该约定）。
+
+## do_wait
+
+**Pre-Condition**:
+
+- 调用者为父进程，`pid >= 0`，`code_store` 可为 NULL。
+
+**Post-Condition**:
+
+- 成功返回 0：被等待的子进程已被回收（内核栈与 PCB 释放），其退出码写入 `*code_store`；
+- 失败返回负错误码且不改变任何进程的状态。
+
+**Case 1（`pid > 0`）**：用 `find_proc(pid)` 查找；不存在或 `parent != current` → 返回 `-E_BAD_PROC`。
+
+**Case 2（`pid == 0`）**：遍历 `proc_list`，取任意 `parent == current` 的子进程；一个都没有 → 立即返回 `-E_BAD_PROC`（不得睡眠）。
+
+**Case 3（找到子进程且已退出）**：把该子进程移出哈希表与进程链表（先摘链），释放其内核栈与 PCB，写入 `*code_store`，返回 0。
+
+**Case 4（找到子进程但未退出）**：`current->state = PROC_SLEEPING`、`current->wait_state = WT_CHILD`、调用 `schedule()`；被唤醒后若 `current->flags & PF_EXITING` 则 `do_exit(-E_KILLED)`，否则**重新扫描**（子进程可能已被 kill 或已被其他路径处理）。
+
+**Case 5（`code_store` 非空）**：写入前必须确认该用户地址可写（用 `user_mem_check` 校验）。
+
+**Requirements**:
+
+- 必须是"扫描—睡眠—重扫"的循环结构，不能只扫描一次；
+- 回收顺序：先 `unhash_proc` / `remove_links`，再释放内核栈，最后 `kfree` PCB；
+- `mm` 的回收在子进程 `do_exit()` 中完成，`do_wait()` 只负责内核栈与 PCB；
+- 摘链与释放之间需要关中断保护，避免与调度器竞争。
+````
+
+**实现迭代过程：**
+
+**第一轮：照指导书写骨架，被工程实际接口"打脸"。** 先按手册把六个函数写成草稿，随后单文件编译，暴露出三个"记忆偏差"：
+
+- `do_wait()` 里用了 `true` / `false`，报 `error: 'true' undeclared`——本仓库 `libs/defs.h:13` 只有 `typedef long long bool;`，没有引入 `<stdbool.h>`，改为 `0` / `1`；
+- 计划用 `kva2pa()` 转换页表根，实际没有这个函数，工程只提供 `PADDR()` / `KADDR()` 宏（`kern/mm/pmm.h:59, :73`），全部改用 `PADDR(mm->pgdir)`；
+- 手册与工程的结构体字段名不完全一致（`elfhdr`/`proghdr` 的 `p_va`、`p_filesz`、`p_memsz` 等），以 `libs/elf.h` 为准重写解析逻辑。
+
+**第二轮：`do_execve` 的名字指针时序缺陷。** 第一版顺序是"销毁旧 mm → `load_icode` → `set_proc_name(current, name)`"。走查时发现 `name` 来自用户栈，`exit_mmap` 之后那几页已被回收，`strlen`/`strcpy` 会读到已释放页面（在本实验中可能侥幸不崩，但 fork 之后的 exec 会踩坑）。改为先在栈上 `char local_name[PROC_NAME_LEN + 1]` 拷贝并按 `PROC_NAME_LEN` 截断，再销毁旧 mm，最后用局部缓冲命名。同时把"销毁旧 mm 前必须先切回 `boot_pgdir_pa`"补进实现——否则内核会用已被回收的页表继续执行。
+
+**第三轮：`do_wait` 的"死等"与 `init_main` 挂死。** 第一版把"没找到子进程"也当成"继续等待"，导致 `init_main` 一开始的 `do_wait(-1, NULL)` 直接睡死。对照 `code/tools/test_lab5.c:50-58` 才发现该调用期望**立即返回负值**（此时 `initproc` 还没创建子进程）。修正是把 `do_wait` 写成状态机：`pid > 0` 查不到、或 `pid == 0` 一个子进程都没有 → 立即 `-E_BAD_PROC`；找到但未退出 → 置 `PROC_SLEEPING` + `WT_CHILD` 后 `schedule()`；被唤醒后若自身 `PF_EXITING` 则 `do_exit(-E_KILLED)`，否则**重新扫描**（子进程可能已被 kill）。这一改动同时保证了"先回收僵尸、再进入睡眠"不会漏掉竞态窗口。
 
 ---
 
