@@ -477,8 +477,6 @@ int do_wait(int pid, int *code_store);
 > **问题 3（设计层面，最容易错）：`do_execve()` 里名字拷贝与旧地址空间销毁的先后顺序。** 第一版先 `exit_mmap` + `mm_destroy` 旧 mm，再 `set_proc_name(current, name)`——但 `name` 指针通常位于用户栈上，此时那几页已经被回收，读到的是已释放页面。改为先在栈上 `local_name[PROC_NAME_LEN + 1]` 拷贝并截断，再销毁旧 mm，最后 `set_proc_name`。**提示词修正**：把这条从"实现细节"提升为 `[SPECIFICATION]` 中的显式 `Requirements`（时序要求），而不是指望模型自己发现。
 >
 > **问题 4：`do_wait()` 在"没有子进程"时不能睡眠。** `code/tools/test_lab5.c:50-58` 在 `init_main()` 入口就调用 `do_wait(-1, NULL)`，期望立即得到负返回值。第一版把"未找到子进程"也当成"继续等待"，`init_main` 直接挂死、测试打不出 `[Test Process Control]`。改为：`pid > 0` 查不到、或 `pid == 0` 一个子进程都没有时，立即 `return -E_BAD_PROC`。**提示词修正**：在 `[SPECIFICATION]` 的 Case 1 / Case 2 里明确"无子进程立即失败返回"，并附上测试源码位置。
->
-> **问题 5：没有完整运行环境时如何验证。** 本机 `make` 无法生成 `bin/kernel`（`page_insert`、`page_init`、`schedule`、`switch_to`、`sys_*` 属于其他模块，尚未补齐），因此采用两级静态验证：① `make obj/kern/process/proc.o` 单文件编译（`-Wall -Wno-unused`，0 warning，另加 `-Wextra` 复核）；② `riscv64-unknown-elf-ld -r obj/kern/process/proc.o obj/kern/trap/trapentry.o` 部分链接，确认 `kernel_execve()` 内联汇编里的 `j __trapret` 能解析到 `trapentry.S` 的 `.globl` 标签。**提示词修正**：`[RELY]` 里点明 `__trapret` 是现成汇编标签、`sp` 指向 trapframe 的约定，避免模型自造跳转或在 C 里手写恢复逻辑。
 
 ---
 
