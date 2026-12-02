@@ -83,8 +83,129 @@ void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
 //lab4 请补充你在lab4中的代码
+//lab4 function2 2410868
 
-//lab5 function2 YOUR CODE update alloc_proc
+/* alloc_proc - 分配一个 proc_struct，并把所有字段置为安全初值
+ *
+ * lab5 相对 lab4 多了几块字段：mm、tf、exit_code、wait_state 和进程树三指针。
+ * 先整体 memset 再逐个显式赋值：memset 只是保证不残留 kmalloc 的垃圾值，
+ * 语义上该给初值的字段仍然写清楚。
+ */
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        memset(proc, 0, sizeof(struct proc_struct));
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->runs = 0;
+        proc->kstack = 0;
+        proc->need_resched = 0;
+        proc->parent = NULL;
+        proc->mm = NULL;             // lab5 新增：内核线程没有用户地址空间
+        proc->tf = NULL;             // 由 copy_thread 在 setup_kstack 之后填写
+        proc->pgdir = boot_pgdir_pa; // satp 里要的是物理地址
+        proc->flags = 0;
+        memset(proc->name, 0, PROC_NAME_LEN + 1);
+        proc->exit_code = 0;         // lab5 新增：退出码，do_wait 取走
+        proc->wait_state = 0;        // lab5 新增：等待类型，0 表示没在等
+        proc->cptr = proc->optr = proc->yptr = NULL; // lab5 新增：进程树
+    }
+    return proc;
+}
+
+// init_main 属于 lab5 function2，稍后在本文件末尾实现，这里先给声明供 proc_init 使用
+static int init_main(void *arg);
+
+/* proc_init - 初始化第一个内核线程 idleproc，并由它创建 initproc
+ *
+ * idleproc 直接接管 kern_init 一路走下来的执行现场，所以没有独立的 tf/context；
+ * 它跑的就是 cpu_idle，need_resched 置 1 好让 schedule 尽快切走。
+ * 之后由它 fork 出 initproc，initproc 的入口是 init_main。
+ */
+void
+proc_init(void)
+{
+    int i;
+
+    list_init(&proc_list);
+    for (i = 0; i < HASH_LIST_SIZE; i++)
+    {
+        list_init(hash_list + i);
+    }
+
+    if ((idleproc = alloc_proc()) == NULL)
+    {
+        panic("cannot alloc idleproc.\n");
+    }
+    idleproc->pid = 0;
+    idleproc->state = PROC_RUNNABLE;
+    idleproc->kstack = (uintptr_t)bootstack;
+    idleproc->need_resched = 1;
+    set_proc_name(idleproc, "idle");
+    nr_process = 1;
+    // do_fork 里写的是 proc->parent = current，必须先把自己设成 current
+    current = idleproc;
+
+    int pid = kernel_thread(init_main, "Hello world!!", 0);
+    if (pid <= 0)
+    {
+        panic("create init_main failed.\n");
+    }
+
+    initproc = find_proc(pid);
+    set_proc_name(initproc, "init");
+
+    assert(idleproc != NULL && idleproc->pid == 0);
+    assert(initproc != NULL && initproc->pid == 1);
+}
+
+/* proc_run - 让 proc 成为当前线程
+ *
+ * 三件事必须按顺序完成，且整体不能被中断打断：
+ *   1. 更新 current；
+ *   2. 切换页表：把 satp 指向 proc->pgdir（物理地址，Sv39 模式位在最高位）；
+ *   3. switch_to 保存旧线程的 callee-saved 寄存器、恢复新线程的，
+ *      返回时就已经在新线程的栈上运行了。
+ */
+void
+proc_run(struct proc_struct *proc)
+{
+    if (proc != current)
+    {
+        bool intr_flag;
+        struct proc_struct *prev = current, *next = proc;
+        local_intr_save(intr_flag);
+        {
+            current = proc;
+            write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
+                                (proc->pgdir >> RISCV_PGSHIFT));
+            flush_tlb();
+            switch_to(&(prev->context), &(next->context));
+        }
+        local_intr_restore(intr_flag);
+    }
+}
+
+/* cpu_idle - 空闲线程的执行体
+ *
+ * 没有别的线程可跑时停在 need_resched 轮询里，一旦有人置位就让出 CPU。
+ */
+void
+cpu_idle(void)
+{
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
+}
+
+//lab5 function2 2410868 update alloc_proc
 
 
 // set_proc_name - set the name of proc
@@ -228,7 +349,27 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
+//lab5 function2 2410868 update kernel_thread
+
+/* kernel_thread - 创建一个以内核函数 fn(arg) 为入口的内核线程
+ *
+ * 借道 do_fork：手工拼一个 trapframe，让新线程第一次被调度时走 forkret →
+ * __trapret 这条路径回到 S 态并从 kernel_thread_entry 开始执行。
+ * entry.S 的约定是 a0(=s0) 放函数地址、a1(=s1) 放参数，由 kernel_thread_entry
+ * 负责 jalr 过去。
+ */
+int
+kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    memset(&tf, 0, sizeof(struct trapframe));
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+    // SPP=1 表示 sret 后仍是 S 态；SPIE=1 让 sret 后开中断，sret 之前保持关中断
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
+    return do_fork(clone_flags, 0, &tf);
+}
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -317,7 +458,23 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
 
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2410868
+
+/* copy_thread - 把临时 trapframe 复制到新线程内核栈顶，并设置首次切换上下文
+ *
+ * proc->tf 固定落在内核栈最高处（栈往下长）；esp == 0 说明是内核线程，
+ * 让它从自己 tf 的位置开始用栈，否则第一次压栈就会踩到栈外。
+ */
+static void
+copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
+{
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
+    *(proc->tf) = *tf;
+    proc->tf->gpr.sp = (esp != 0) ? esp : (uintptr_t)proc->tf;
+    proc->tf->gpr.a0 = 0;                  // 子线程看到的“返回值”是 0
+    proc->context.ra = (uintptr_t)forkret; // switch_to 之后先 ret 到 forkret
+    proc->context.sp = (uintptr_t)proc->tf;
+}
 
 
 //lab5 function3 2412796
