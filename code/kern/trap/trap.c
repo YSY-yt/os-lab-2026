@@ -174,6 +174,13 @@ void exception_handler(struct trapframe *tf)
         /* 其他异常本实验不要求具体恢复，打印 Trap frame 后直接返回 */
         cprintf("Unknown exception: cause %d\n", (int)tf->cause);
         print_trapframe(tf);
+        /* 关键：用户态发生不可恢复的异常（如 load/store page fault）时，
+         * 不能原地返回——epc 没前进，sret 会再执行同一条出错指令，
+         * 形成无限异常循环（曾经每秒刷出几百 KB 的 trapframe）。
+         * 正确做法是结束当前进程，让它经由 do_wait 被父进程回收。 */
+        if (!trap_in_kernel(tf)) {
+            do_exit(-E_PANIC);
+        }
         break;
     }
 }

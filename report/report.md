@@ -345,6 +345,8 @@ void exception_handler(struct trapframe *tf);  // 增加 CAUSE_USER_ECALL 分支
 5. **`print_pgdir` 的链接错误。** `pmm.h` 声明了 `void print_pgdir(void)`，lab5 骨架里却没有定义；在 `pmm.c` 补了一个 Sv39 三级页表遍历（识别 1GB/2MB 大页、合并连续 4KB 页），`sys_pgdir` 才能链接通过。
 6. **联调阶段还修了跨模块的阻塞问题。** 为了真正跑通 13 个用户程序，另外修正了 lab5 骨架相对 lab4 的几处回归：`get_pte()` 的非叶子页表项误置 `PTE_U`（QEMU 8.2 会直接 page fault）、`load_icode()` 没处理非页对齐的 `p_va`（本工程 user.ld 从 `0x800020` 开始）、`copy_mm()` 没更新 `proc->pgdir`、`load_icode()` 的 `mm_count` 初值、时钟中断未置 `need_resched`（`spin` 会被饿死）、SLOB arena 增长影响 `nr_free_pages` 自检，以及 `divzero` 被 GCC 优化掉 `div`。这些修改都记在各自的代码注释里。
 
+7. **收口阶段补修：用户态不可恢复异常会无限重试。** `make grade` 跑到 `faultread` 一类程序时，串口日志在几十秒内涨到 39 MB——`cause 13`（load page fault）落在 `exception_handler` 的 `default` 分支，只打印 trapframe 就返回，而 `epc` 没有前进，`sret` 于是再次执行同一条出错指令，形成无限异常循环。修法是在 `default` 分支判断 `trap_in_kernel(tf)`：来自用户态就调用 `do_exit(-E_PANIC)` 结束当前进程（由父进程 `do_wait` 回收），内核态的异常保持原来的兜底打印。修复后 `faultread` 从 83 万行降到 125 行，并且能正常走到 `init check memory pass.`。
+
 ---
 
 ### 功能模块二：创建加载第一个用户进程
