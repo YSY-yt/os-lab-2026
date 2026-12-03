@@ -3,7 +3,8 @@
 > 本文件是本小组的内部工作文档，用于明确 lab5 三个部分的负责人、具体工作内容与交付要求。
 > 仓库：<https://github.com/YSY-yt/os-lab-2026>　分支：`lab5`
 > 实验指导书：<http://oslab.mobisys.top/lab2026/_book/lab5/lab5.html>
-> 当前状态：**准备阶段**（分支已建立、环境已适配，功能代码待实现）
+> **✅ 本实验已完成**：`make grade` 得分 **130/130**（13 个用户程序全部通过，三个注入测试也全部出现）。
+> 终版提交：`lab5` 分支 `498069b`。下文的"准备阶段""编译不过"等表述均指**开工时的初始状态**，留作记录。
 
 ---
 
@@ -204,17 +205,17 @@ case CAUSE_USER_ECALL:
 
 ### 1.3 验收标准
 
-- `[Test Syscall] PASS`
+- ✅ `[Test Syscall] PASS`
 - `hello`、`badarg` 等程序能正确运行
 
 ### 1.4 完成标准（自检）
 
-- [ ] `[Test Syscall]` 通过
-- [ ] 非法系统调用号（含 0）返回 `-E_INVAL`
-- [ ] `ecall` 返回地址前移 4 字节，不出现重复执行
-- [ ] 用户指针参数经过 `user_mem_check`
-- [ ] 注释保留、`YOUR CODE` 换成学号
-- [ ] `prompt.md` 第一节提示词已填全
+- [x] `[Test Syscall]` 通过
+- [x] 非法系统调用号（含 0）返回 `-E_INVAL`
+- [x] `ecall` 返回地址前移 4 字节，不出现重复执行
+- [x] 用户指针参数经过 `user_mem_check`
+- [x] 注释保留、`YOUR CODE` 换成学号
+- [x] `prompt.md` 第一节提示词已填全
 
 ### 1.5 易错点
 
@@ -283,17 +284,17 @@ static int kernel_execve(const char *name, unsigned char *binary, size_t size) {
 
 ### 2.3 验收标准
 
-- `[Test Process Create] PASS`
+- ✅ `[Test Process Create] PASS`
 - `kernel_execve: pid = 2, name = "..."` 与 `init check memory pass.` 出现
 
 ### 2.4 完成标准（自检）
 
-- [ ] `[Test Process Create]` 通过
-- [ ] 用户程序能从 ELF 入口开始执行（`hello` 打印 `Hello world!!.`）
-- [ ] `kernel_execve` 之后确实进入 U 态（`sstatus.SPP = 0`）
-- [ ] `do_execve` 前旧 mm 已完整回收
-- [ ] 注释保留、`YOUR CODE` 换成学号
-- [ ] `prompt.md` 第二节提示词已填全
+- [x] `[Test Process Create]` 通过
+- [x] 用户程序能从 ELF 入口开始执行（`hello` 打印 `Hello world!!.`）
+- [x] `kernel_execve` 之后确实进入 U 态（`sstatus.SPP = 0`）
+- [x] `do_execve` 前旧 mm 已完整回收
+- [x] 注释保留、`YOUR CODE` 换成学号
+- [x] `prompt.md` 第二节提示词已填全
 
 ### 2.5 易错点
 
@@ -350,16 +351,16 @@ for (; start < end; start += PGSIZE) {
 
 ### 3.3 验收标准
 
-- `[Test Process Control] PASS`
+- ✅ `[Test Process Control] PASS`
 - `exit`、`spin`、`forktest` 等程序通过
 
 ### 3.4 完成标准（自检）
 
-- [ ] `[Test Process Control]` 通过
-- [ ] `do_yield()` 返回 0 且置 `need_resched`
-- [ ] `do_kill(-1) == -E_INVAL`、`do_wait(-1, NULL) == -E_BAD_PROC`
-- [ ] `fork` 出的子进程有独立地址空间（父进程修改不影响子进程）
-- [ ] 注释保留、`YOUR CODE` 换成学号
+- [x] `[Test Process Control]` 通过
+- [x] `do_yield()` 返回 0 且置 `need_resched`
+- [x] `do_kill(-1) == -E_INVAL`、`do_wait(-1, NULL) == -E_BAD_PROC`
+- [x] `fork` 出的子进程有独立地址空间（父进程修改不影响子进程）
+- [x] 注释保留、`YOUR CODE` 换成学号
 
 ### 3.5 易错点
 
@@ -374,32 +375,32 @@ for (; start < end; start += PGSIZE) {
 
 ### 代码
 
-- [ ] `cd code && make clean && make` 编译通过且无警告
-- [ ] `make qemu` 能进入用户态并运行默认程序
-- [ ] `make grade` 全部通过（`Total Score` 达到满分）
-- [ ] 八处 lab2/lab3/lab4 代码已补回，全部 `lab5 functionN` 已填并替换为学号
-- [ ] `RESTORE_ALL` 已支持用户态返回
-- [ ] `proc_init` / `init_main` 函数名未被修改（注入依赖）
-- [ ] `bin/`、`obj/` 未被提交
+- [x] `cd code && make clean && make` 编译通过且无警告
+- [x] `make qemu` 能进入用户态并运行默认程序
+- [x] `make grade` 全部通过（`Total Score` 达到满分）
+- [x] 八处 lab2/lab3/lab4 代码已补回，全部 `lab5 functionN` 已填并替换为学号
+- [x] `RESTORE_ALL` 已支持用户态返回
+- [x] `proc_init` / `init_main` 函数名未被修改（注入依赖）
+- [x] `bin/`、`obj/` 未被提交
 
 ### 报告
 
-- [ ] 六节齐全，**全文无"待填写"**
-- [ ] 四个功能模块都有「最终提示词」**和**「实现迭代过程」
-- [ ] 报告要求第 4、5 条已覆盖
-- [ ] 知识点对应表、未覆盖清单已写
-- [ ] Challenge 思考题已答
-- [ ] 三处「负责人」已署名，分工表与完成日期已填
+- [x] 六节齐全，**全文无"待填写"**
+- [x] 四个功能模块都有「最终提示词」**和**「实现迭代过程」
+- [x] 报告要求第 4、5 条已覆盖
+- [x] 知识点对应表、未覆盖清单已写
+- [x] Challenge 思考题已答
+- [x] 三处「负责人」已署名，分工表与完成日期已填
 
 ### 提示词与图片
 
-- [ ] `prompt.md` 三节齐全，迭代记录表已填
-- [ ] `report/images/` 下有 `lab5_qemu.png` 与 `lab5_grade.png`
+- [x] `prompt.md` 三节齐全，迭代记录表已填
+- [x] `report/images/` 下有 `lab5_qemu.png` 与 `lab5_grade.png`
 
 ### 分支
 
-- [ ] 成果在 `lab5` 分支，根下只有 `code/` 与 `report/`
-- [ ] 已 `git push`
+- [x] 成果在 `lab5` 分支，根下只有 `code/` 与 `report/`
+- [x] 已 `git push`
 
 ---
 
@@ -462,3 +463,25 @@ make build-forktest && make qemu
 > 7. 列出你认为 OS 原理中很重要、但在本实验中没有对应上的知识点。
 >
 > 注意有"lab5"的注释，代码中所有需要完成的地方（challenge 除外）都有"lab5"和"YOUR CODE"的注释，请在提交时特别注意保持注释，并将"YOUR CODE"替换为自己的学号。
+
+---
+
+## 七、完成记录
+
+| 部分 | 负责人 | 完成内容 | 提交 |
+|---|---|---|---|
+| 部分一 | 2413628-黄乐仁 | `RESTORE_ALL` 用户态扩展、`exception_handler` 的 ecall 分支、`syscall()` 与九个 `sys_*`；补回 lab2/lab3 代码 | `84d3328` |
+| 部分二 | 2410868-孙锘梵 | `alloc_proc`/`kernel_thread` 更新、`init_main`/`user_main`、`kernel_execve`、`do_execve`/`load_icode`、`do_wait`；补回 lab2 Best-Fit 与 lab4 进程创建 | `e39ed7b` |
+| 部分三 | 2412796-杨斯源 | `do_fork`/`copy_mm`/`dup_mmap`/`copy_range`、`do_exit`/`do_yield`/`do_kill`；补回 lab4 的 `switch_to`/`schedule`；报告 3.1/3.2/五/六节与 `prompt.md` 汇总；全量验证与收口修复 | `8bb2c46`、`b647b7b`、`498069b` |
+
+**最终验证**
+
+- `make` 编译通过、无警告（唯一警告是 `user/testbss.c` 故意越界访问的测试代码）
+- `make qemu`：`check_vmm() succeeded.` → `kernel_execve: pid = 2, name = "exit".` → fork/wait/exit 输出 → `init check memory pass.`
+- `make grade`：**130/130**，13 个用户程序全部 OK
+- 三个注入测试 `[Test Process Create]` / `[Test Syscall]` / `[Test Process Control]` 全部通过
+
+**收口阶段额外修复**
+
+1. **用户态不可恢复异常无限重试**：`cause 13`（load page fault）落在 `exception_handler` 的 `default` 分支，只打印 trapframe 不推进 `epc`，形成死循环（日志 39 MB）。改为用户态异常直接 `do_exit(-E_PANIC)`，`faultread` 等从 90 秒降到 5 秒。
+2. **环境适配五处**：`-kernel` 启动、启动页表低 1G 恒等映射、`kmalloc` 指针转换、GDB 自动探测、`grade.sh` 改为轮询串口输出。
