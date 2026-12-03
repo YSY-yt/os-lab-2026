@@ -116,7 +116,15 @@ void syscall(void);                             // kern/syscall/syscall.c
 static int sys_exit/fork/wait/exec/yield/kill/getpid/putc/pgdir(uint64_t arg[]);
 ```
 
-**功能说明：** > **待填写（负责人：黄乐仁）**
+**功能说明：**
+
+本模块负责把 lab4 的内核线程体系接到用户态，核心是一条“用户态 `ecall` → 内核处理 → `sret` 回用户态”的完整链路。
+
+1. **入口与现场保存**：用户程序执行 `ecall` 后，硬件跳到 `__alltraps`；`SAVE_ALL` 把 32 个通用寄存器与 `sstatus` / `sepc` / `stval` / `scause` 保存成 36 个槽位的 `trapframe`。用户态进入时 `sscratch` 保存内核栈顶，`SAVE_ALL` 通过 `csrrw sp, sscratch, sp` 完成“用户栈 → 内核栈”的切换，并把用户 `sp` 写回 `trapframe.gpr.sp`。
+2. **异常识别与分发**：`trap()` 按 `cause` 的正负分派到 `interrupt_handler()` 或 `exception_handler()`。`exception_handler()` 在 lab3 的 illegal-instruction / breakpoint 分支之外新增 `CAUSE_USER_ECALL`：先把 `epc` 前移 4 字节（`ecall` 是 4 字节指令，不前移会重复执行），再调用 `syscall()`。
+3. **系统调用分发**：`syscall()` 从 `current->tf` 的 `a0` 取系统调用号、从 `a1~a5` 取五个参数，做边界检查（`0 < num < NUM_SYSCALLS` 且槽位非空）后经 `syscalls[]` 分发给九个 `sys_*`，返回值写回 `a0`；非法号统一返回 `-E_INVAL`。
+4. **九个 `sys_*` 的语义**：`sys_exit/fork/wait/exec/yield/kill` 分别转调 `do_exit/do_fork/do_wait/do_execve/do_yield/do_kill`；`sys_getpid` 返回 `current->pid`；`sys_putc` 调 `cputchar`；`sys_pgdir` 调 `print_pgdir`。`sys_wait` 的 `code_store` 与 `sys_exec` 的 `name/binary` 都是用户指针，先用 `user_mem_check` 校验，避免用户传入非法地址把内核打崩。
+5. **返回路径**：`__trapret → RESTORE_ALL → sret`。`RESTORE_ALL` 先恢复 `sstatus/sepc`，再恢复除 `zero` 外的通用寄存器，`sp` 最后恢复；若 `sstatus.SPP = 0`（返回用户态），还在恢复 `sp` 之前把 `sscratch` 置为内核栈顶 `sp + 36*REGBYTES`，保证下一次用户 trap 仍能正确换栈。这一步是 lab5 相对 lab3 的关键扩展。
 
 **注意事项（指导书原文要点）：**
 
@@ -131,9 +139,172 @@ static int sys_exit/fork/wait/exec/yield/kill/getpid/putc/pgdir(uint64_t arg[]);
 - `[Test Syscall] PASS`（进程创建测试之后由 `init_main` 开头注入）
 - 各用户程序（`hello`、`badarg` 等）能正确运行并输出
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第一节，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：黄乐仁）**
+#### 提示词 0：扩展 `RESTORE_ALL` 支持用户态返回
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `code/kern/trap/trapentry.S`，补全 `RESTORE_ALL` 宏与 `__alltraps` 的函数体，并把它从 lab3 的“纯内核返回”扩展为“内核态/用户态双向返回”。
+
+**操作要求**：必须在项目中修改实际文件；保留 `//lab3 function1` 署名，并把 `YOUR CODE` 替换为学号 2413628。不要改动 `SAVE_ALL` 的寄存器布局、`forkrets` 和 `__trapret` 的入口约定；`trapframe` 固定为 36 个 8 字节槽位。
+
+**输出要求**：直接进行文件操作，使用下面的 `[RELY]` / `[GUARANTEE]` / `[SPECIFICATION]`，不要引入与本任务无关的改动。
+
+[RELY]
+
+```c
+// kern/trap/trapentry.S 已有的 SAVE_ALL（用户态/内核态都能进入）
+csrrw sp, sscratch, sp      // 用户态进入时 sscratch == 内核栈顶；内核态进入时 sscratch == 0
+bnez sp, _save_context
+csrr sp, sscratch
+_save_context:
+    addi sp, sp, -36 * REGBYTES
+    ... STORE x0/x1/x3..x31, sstatus, sepc, tval, scause ...
+    csrrw s0, sscratch, x0  // s0 = 用户 sp（内核态时为内核 sp），sscratch 清零
+
+// struct trapframe { struct pushregs gpr; status; epc; tval; cause; };  // 36*REGBYTES
+// REGBYTES = 8; SSTATUS_SPP = 0x100; SSTATUS_SPIE = 0x20; SSTATUS_SIE = 0x2
+// __trapret: RESTORE_ALL; sret
+// forkrets: move sp, a0; j __trapret   // 新进程/内核线程第一次进入
+```
+
+[GUARANTEE]
+
+```c
+// 必须完成
+.macro RESTORE_ALL
+    ...
+.endm
+
+__alltraps:
+    SAVE_ALL
+    mv a0, sp
+    jal trap
+```
+
+不允许修改 `SAVE_ALL` 的槽位布局，也不允许修改 `__trapret` / `forkrets` 的标签名。
+
+[SPECIFICATION]
+
+**Pre-Condition**：
+
+- 进入 `RESTORE_ALL` 时 `sp` 指向一个完整的 `trapframe`，即 `sp + 36*REGBYTES` 就是该进程的内核栈顶；
+- `sstatus.SPP` 记录被中断/异常前的特权级：1 = S 态，0 = U 态；
+- 内核态 trap 的 `sscratch` 在 `SAVE_ALL` 后为 0；用户态 trap 的 `sscratch` 在 `SAVE_ALL` 后同样被清零。
+
+**Post-Condition**：
+
+- `sstatus`、`sepc` 按 trapframe 恢复；除 `zero` 外的 31 个通用寄存器恢复，`sp` 最后恢复；
+- `sret` 后回到 `sepc`，特权级由恢复后的 `SPP` 决定；
+- 若返回用户态，`sscratch` 已置为内核栈顶，下一次用户 trap 的 `SAVE_ALL` 能正确换栈。
+
+**Case 1（返回内核态，SPP=1）**：恢复 `sstatus/sepc` 与通用寄存器，`sp` 最后恢复；不修改 `sscratch`（保持 0），避免内核 trap 递归时误用用户栈。
+
+**Case 2（返回用户态，SPP=0）**：在恢复 `sp` 之前计算 `内核栈顶 = sp + 36*REGBYTES` 并写入 `sscratch`，然后再恢复 `sp` 与其他寄存器；`sret` 后用户态继续执行。
+
+**Requirements**：
+
+- 先恢复 `sepc/sstatus`，再恢复通用寄存器；`x2(sp)` 必须最后恢复；
+- 计算 `sscratch` 的中间值不能放在后续会被 `LOAD` 覆盖的寄存器里（例如放在 `t0`，但要在 `LOAD x5` 之前完成 `csrw`）；
+- 不要照搬 lab3 的纯内核版本：lab3 不需要设置 `sscratch`，而本实验一旦把 `SPP` 清 0，就必须补上这一步。
+````
+
+#### 提示词 1：实现 `syscall()` 与九个 `sys_*`
+
+````markdown
+[PROMPT]
+
+**任务**：实现 `code/kern/syscall/syscall.c` 的 `syscall()` 与九个 `sys_*`，并在 `code/kern/trap/trap.c` 的 `exception_handler()` 中增加 `CAUSE_USER_ECALL` 分支。
+
+**操作要求**：必须在项目中修改实际文件；保留 `//lab5 function1` 署名，把 `YOUR CODE` 替换为学号 2413628；不要改动 `syscalls[]` 的槽位，也不要改动 `user/libs/syscall.c` 的封装约定（调用号在 `a0`，参数在 `a1~a5`，返回值写回 `a0`）。
+
+**输出要求**：直接进行文件操作，使用下面的信息，不要引入与本任务无关的功能。
+
+[RELY]
+
+```c
+// trapframe 与用户封装（kern/trap/trap.h, user/libs/syscall.c）
+struct trapframe { struct pushregs gpr; uintptr_t status, epc, tval, cause; };
+// 系统调用号在 a0，参数 a1~a5，返回值写回 a0；ecall 是 4 字节指令
+// user/libs/syscall.c 的 syscall() 已经把 num/a[0..4] 放进 a0~a5
+
+// 系统调用号（libs/unistd.h）
+SYS_exit=1, SYS_fork=2, SYS_wait=3, SYS_exec=4,
+SYS_yield=10, SYS_kill=12, SYS_getpid=18, SYS_putc=30, SYS_pgdir=31
+
+// 内核侧可依赖的接口（kern/process/proc.h, kern/mm/vmm.h, kern/libs/stdio.h, kern/mm/pmm.h）
+int do_exit(int); int do_fork(uint32_t, uintptr_t, struct trapframe *);
+int do_wait(int, int *); int do_execve(const char *, size_t, unsigned char *, size_t);
+int do_yield(void); int do_kill(int);
+bool user_mem_check(struct mm_struct *, uintptr_t, size_t, bool);
+void cputchar(int); void print_pgdir(void);
+extern struct proc_struct *current;   // current->pid, current->tf, current->mm
+#define E_INVAL 3
+
+// CAUSE_USER_ECALL = 0x8（libs/riscv.h）
+```
+
+[GUARANTEE]
+
+```c
+void syscall(void);
+static int sys_exit(uint64_t arg[]);
+static int sys_fork(uint64_t arg[]);
+static int sys_wait(uint64_t arg[]);
+static int sys_exec(uint64_t arg[]);
+static int sys_yield(uint64_t arg[]);
+static int sys_kill(uint64_t arg[]);
+static int sys_getpid(uint64_t arg[]);
+static int sys_putc(uint64_t arg[]);
+static int sys_pgdir(uint64_t arg[]);
+void exception_handler(struct trapframe *tf);  // 增加 CAUSE_USER_ECALL 分支
+```
+
+不得修改函数签名；可以增加 `static` 辅助函数或前向声明。
+
+[SPECIFICATION]
+
+## syscall
+
+**Pre-Condition**：由 `exception_handler()` 在 `current->tf` 已指向当前 trapframe 时调用；`current != NULL`。
+
+**Post-Condition**：合法号 → 对应 `sys_*` 的返回值写入 `tf->gpr.a0`；非法号 → 写入 `-E_INVAL`。
+
+**Case 1（合法号）**：`num > 0 && num < NUM_SYSCALLS && syscalls[num] != NULL` → `arg[0..4] = a1..a5`，`tf->gpr.a0 = syscalls[num](arg)`。
+
+**Case 2（非法号，含 0 / 未实现槽位）**：`tf->gpr.a0 = -E_INVAL`，不访问 `syscalls[]` 的空槽。
+
+**Requirements**：必须从 `current->tf` 取 trapframe（测试直接设置 `current->tf`）；`num = 0` 必须判非法。
+
+## 九个 sys_*
+
+- `sys_exit`：`return do_exit((int)arg[0]);`
+- `sys_fork`：`return do_fork(0, current->tf->gpr.sp, current->tf);`（必须把父进程用户栈指针传下去，`copy_thread` 用它初始化子进程的 `sp`）
+- `sys_wait`：`code_store != NULL` 时用 `user_mem_check(current->mm, code_store, sizeof(int), 1)` 校验，失败返回 `-E_INVAL`，否则 `do_wait`
+- `sys_exec`：对 `name`（长度 `len`）和 `binary`（长度 `size`）分别 `user_mem_check(..., 0)`，失败 `-E_INVAL`，否则 `do_execve`
+- `sys_yield`：`do_yield()`
+- `sys_kill`：`do_kill((int)arg[0])`
+- `sys_getpid`：`current->pid`
+- `sys_putc`：`cputchar((int)arg[0]); return 0;`
+- `sys_pgdir`：`print_pgdir(); return 0;`
+
+## exception_handler 的 ecall 分支
+
+**Case**：`tf->cause == CAUSE_USER_ECALL` → 先 `tf->epc += 4`（ecall 占 4 字节），再 `syscall()`；否则返回后会重复执行同一条 `ecall`。
+
+**Requirements**：保留 lab3 的 illegal-instruction / breakpoint 分支；用户态异常不得让内核 panic。
+````
+
+**实现迭代过程：**
+
+1. **先补回 lab3 的现场、再补新分支。** 开始时 `trap.c` 只剩 `print_ticks/idt_init/print_regs`，直接 `make` 会在链接 `syscall.c` 前就失败。先把 lab3 的 `interrupt_handler()` 与 `exception_handler()` 原样补回，再在 `exception_handler()` 的 `switch` 里加 `CAUSE_USER_ECALL`，避免把“补回旧代码”和“扩展新功能”混在一次修改里。
+2. **`syscall()` 的边界检查是第一个踩坑点。** 最初写成 `if (num >= 0 && num < NUM_SYSCALLS)`，0 号会命中 `syscalls[0]` 的空槽；同时 `SYS_clone` 等未实现槽位也没有保护。改为 `num > 0 && ... && syscalls[num] != NULL` 后，`[Test Syscall]` 的“0 号返回 `-E_INVAL`”与“`SYS_getpid` 返回 `current->pid`”两条断言同时通过。
+3. **`RESTORE_ALL` 必须处理 `sscratch`。** lab3 的版本只在内核态工作，`sp` 恢复正确但 `sscratch` 仍为 0；第一次用户态 trap 返回后，下一次用户 trap 的 `SAVE_ALL` 会把用户栈当成内核栈。最终在 `RESTORE_ALL` 里判断 `sstatus.SPP`：`SPP=0` 时先算 `内核栈顶 = sp + 36*REGBYTES` 写入 `sscratch`，再恢复 `sp`。中间值放在 `t0`，并在后续 `LOAD x5` 覆盖它之前完成 `csrw`。
+4. **`sys_fork` 的第二个参数不能想当然传 0。** 按任务书的伪代码先写成 `do_fork(0, 0, current->tf)`，结果 `copy_thread()` 的“`esp == 0` 表示内核线程”分支把子进程的 `gpr.sp` 写成了内核地址，子进程第一次压栈立刻 store page fault。改为把 `current->tf->gpr.sp` 作为第二个参数后，子进程从父进程的用户栈继续执行。
+5. **`print_pgdir` 的链接错误。** `pmm.h` 声明了 `void print_pgdir(void)`，lab5 骨架里却没有定义；在 `pmm.c` 补了一个 Sv39 三级页表遍历（识别 1GB/2MB 大页、合并连续 4KB 页），`sys_pgdir` 才能链接通过。
+6. **联调阶段还修了跨模块的阻塞问题。** 为了真正跑通 13 个用户程序，另外修正了 lab5 骨架相对 lab4 的几处回归：`get_pte()` 的非叶子页表项误置 `PTE_U`（QEMU 8.2 会直接 page fault）、`load_icode()` 没处理非页对齐的 `p_va`（本工程 user.ld 从 `0x800020` 开始）、`copy_mm()` 没更新 `proc->pgdir`、`load_icode()` 的 `mm_count` 初值、时钟中断未置 `need_resched`（`spin` 会被饿死）、SLOB arena 增长影响 `nr_free_pages` 自检，以及 `divzero` 被 GCC 优化掉 `div`。这些修改都记在各自的代码注释里。
 
 ---
 

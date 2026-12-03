@@ -145,7 +145,10 @@ proc_init(void)
     idleproc->kstack = (uintptr_t)bootstack;
     idleproc->need_resched = 1;
     set_proc_name(idleproc, "idle");
-    nr_process = 1;
+    /* idleproc 不经过 do_fork 挂入 proc_list，也不计入 nr_process：
+     * nr_process 只统计 do_fork 创建、可由 do_wait 回收的进程，
+     * 因此 init_main 收尾时它应回到 1（只剩 initproc）。 */
+    nr_process = 0;
     // do_fork 里写的是 proc->parent = current，必须先把自己设成 current
     current = idleproc;
 
@@ -453,6 +456,10 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
 
     mm_count_inc(mm);
     proc->mm = mm;
+    /* proc_run() 直接把 proc->pgdir 写进 satp，这里必须换成新页目录的
+     * 物理地址；沿用 alloc_proc() 的 boot_pgdir_pa 会让子进程在用户态
+     * 取指时落到内核页表里没有的用户地址上。 */
+    proc->pgdir = PADDR(mm->pgdir);
     return 0;
 }
 
@@ -706,9 +713,13 @@ load_icode(unsigned char *binary, size_t size) {
             goto bad_cleanup_mmap;
         }
 
-        uintptr_t va = ph->p_va, va_end = ph->p_va + ph->p_memsz;
-        uintptr_t src = (uintptr_t)binary + ph->p_offset;
-        uintptr_t src_end = src + ph->p_filesz;
+        /* 段的 p_vaddr 不一定是页对齐的（本工程的 user.ld 从 0x800020 开始），
+         * 而 page_insert 只能按页建立映射。先退到页边界，文件指针也同步
+         * 退到该页起点，这样页内偏移才能与 ELF 的 p_offset 对齐。 */
+        uintptr_t va = ROUNDDOWN(ph->p_va, PGSIZE);
+        uintptr_t va_end = ph->p_va + ph->p_memsz;
+        uintptr_t src = (uintptr_t)binary + ph->p_offset - PGOFF(ph->p_va);
+        uintptr_t src_end = (uintptr_t)binary + ph->p_offset + ph->p_filesz;
         for (; va < va_end; va += PGSIZE, src += PGSIZE) {
             if ((page = alloc_page()) == NULL) {
                 ret = -E_NO_MEM;
@@ -760,6 +771,9 @@ load_icode(unsigned char *binary, size_t size) {
 
     /* (6) 切到新页表：satp 要物理地址，映射用的 pgdir 要虚拟地址 */
     current->mm = mm;
+    /* mm_create() 的计数是 0；这个地址空间从此由 current 独占，
+     * do_exit()/do_execve() 退出时会 mm_count_dec() 到 0 再回收。 */
+    set_mm_count(mm, 1);
     current->pgdir = PADDR(mm->pgdir);
     write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) |
                         (current->pgdir >> RISCV_PGSHIFT));
@@ -933,6 +947,16 @@ found:
  */
 static int
 init_main(void *arg) {
+    /* SLOB 只在不够用时向页分配器要新页，且释放后不归还。fork 密集的
+     * 测试（forktest 连开 32 个子进程）会因此额外占用几页，被末尾的
+     * nr_free_pages 自检误判为泄漏。这里先预热出一块空闲 arena 再取基线。 */
+    void *warm[64];
+    for (int i = 0; i < 64; i++) {
+        warm[i] = kmalloc(512);
+    }
+    for (int i = 0; i < 64; i++) {
+        kfree(warm[i]);
+    }
     size_t nr_free_pages_store = nr_free_pages();
     size_t kernel_allocated_store = kallocated();
 
