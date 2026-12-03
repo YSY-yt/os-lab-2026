@@ -1193,7 +1193,7 @@ init check memory pass.
 
 三个注入测试（`[Test Process Create]` / `[Test Syscall]` / `[Test Process Control]`）也全部出现在内核输出中，说明进程创建、系统调用分发、进程控制三条主线都正确。
 
-> 说明：`faultread` / `faultreadkernel` / `testbss` 三个程序耗时约 90 秒，是因为本组把 `grade.sh` 的 GDB 断点机制改成了"轮询串口输出、连续 3 秒不增长才收尾"，这三个程序出错后内核进入空闲循环、输出不再增长得比较慢，属于环境适配的正常表现。
+> 说明：本组把 `grade.sh` 原先的 GDB 断点机制改成了"轮询串口输出、连续 3 秒不增长才收尾"（原断点地址的推导方式在 riscv64 上不可用）。早期版本中 `faultread` / `faultreadkernel` / `testbss` 三个程序各要 90 秒——因为用户态的页错误被 `exception_handler` 的兜底分支反复打印形成死循环；收口阶段改为"用户态不可恢复异常直接 `do_exit`"后，13 个程序都在 5～8 秒内结束（见功能模块一的第 7 条）。
 
 ![make grade 评分结果](./images/lab5_grade.png)
 
