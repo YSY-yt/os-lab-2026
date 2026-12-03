@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab 5: 用户程序（系统调用 / 第一个用户进程 / 进程复制 / 进程控制） |
 | **小组成员** | 2412796-杨斯源（组长）、2413628-黄乐仁、2410868-孙锘梵 |
-| **完成日期** | 待填写 |
+| **完成日期** | 2026-12-03 |
 
 ### 小组分工
 
@@ -40,18 +40,18 @@
 
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |------|------------|---------|------|
-| 2412796-杨斯源 | 待填写 | 待填写 | |
-| 2413628-黄乐仁 | 待填写 | 待填写 | |
+| 2412796-杨斯源 | Claude Code（终端 Agent） | DeepSeek V4 Flash | |
+| 2413628-黄乐仁 | Claude Code（终端 Agent） | DeepSeek V4 Flash | |
 | 2410868-孙锘梵 | DeepSeek Harness | DeepSeek v4.1-Flash | |
 
 **运行环境：**
 
 | 组件 | 版本 / 包名 |
 |------|-------------|
-| 操作系统 | 待填写 |
-| 交叉编译器 | 待填写 |
-| 模拟器 | 待填写 |
-| 调试器 | 待填写 |
+| 操作系统 | Ubuntu 24.04.5 LTS（WSL2） |
+| 交叉编译器 | `riscv64-unknown-elf-gcc` 15.1.0 |
+| 模拟器 | `qemu-system-riscv64` 8.2.2（apt 包 `qemu-system-misc`） |
+| 调试器 | `gdb-multiarch` 15.1 |
 
 **本实验做的环境适配**（与 lab2~lab4 同源，已提交在 `code/` 内）：
 
@@ -69,15 +69,54 @@
 
 ### 3.1 本章节的逻辑主线
 
-> **待填写（负责人：杨斯源）**
-> 建议围绕：本章在 lab4 的内核线程之上加入"用户态"，四条主线——
-> 系统调用（用户 → 内核）、第一个用户进程（内核线程 → 用户进程）、进程复制（fork）、进程退出与回收。
-> 关键链路：`ecall → __alltraps → SAVE_ALL → trap → exception_handler → syscall → sys_* → do_* → __trapret → sret`。
+本章要解决的问题是"**怎样让内核第一次把 CPU 交给用户程序，并持续为用户程序服务**"。lab4 结束时，系统里只有内核线程，所有代码都在 S 态跑、共享一张内核页表；本章要在这之上加出一个 U 态的执行环境。围绕这个目标，有四条互相咬合的主线：
+
+**第一条是"进入内核的入口"——系统调用。** 用户程序不能直接调用内核函数，只能把系统调用号放进 `a0`、参数放进 `a1`~`a5`，然后执行 `ecall`。硬件把这条指令变成一次异常：`scause = CAUSE_USER_ECALL`，`sepc` 指向 `ecall` 本身。内核的 `exception_handler` 认出这种异常，把 `epc` 前移 4 字节（避免返回后重复执行），再交给 `syscall()` 按号分发。
+
+**第二条是"第一次进入用户态"。** 内核线程 `init_main` 创建 `user_main`，`user_main` 调用 `kernel_execve` 把内嵌在镜像里的 ELF 交给 `do_execve`；`load_icode` 建立全新的用户地址空间（代码段、数据段、用户栈），并把 `current->tf` 填成"用户入口 + 用户栈顶 + SPP=0"；最后 `kernel_execve` 直接跳到 `__trapret`，借通用的异常返回路径 `sret` 回到 U 态。**这一步是整章的分水岭**：在此之前系统只会跑内核线程，在此之后才有了真正的用户进程。
+
+**第三条是"复制用户进程"。** `fork` 不能只复制 PCB，还要复制地址空间：`do_fork → copy_mm → dup_mmap → copy_range`，先按 VMA 把区间复制过去，再按页把内容拷到新物理页、在新页表里建立带 `PTE_U` 的映射。子进程由此拥有独立的执行实体与独立的地址空间，父进程的修改不再影响它。
+
+**第四条是"进程怎么结束、怎么回收"。** `do_exit` 释放用户地址空间、把进程置为 `PROC_ZOMBIE`、唤醒等待的父进程；`do_wait` 在父进程侧回收僵尸子进程；`do_yield` 主动让出 CPU；`do_kill` 置 `PF_EXITING` 让目标进程在下一个检查点退出。四者与调度器一起，把进程生命周期的闭环补上。
+
+把这四条串起来，就是本章的完整调用链：
+
+```
+用户程序：ld a0, 系统调用号；ld a1..a5, 参数；ecall
+   → 硬件：sepc=ecall 地址，scause=CAUSE_USER_ECALL，SPP=0
+   → __alltraps → SAVE_ALL（构造 36 slot trapframe）
+   → trap → trap_dispatch → exception_handler
+        → epc += 4 → syscall() → syscalls[num](arg) → do_*
+   → __trapret → RESTORE_ALL（恢复用户 sp、sstatus，重设 sscratch）→ sret
+   → 回到用户程序的下一条指令，返回值在 a0
+```
+
+其中"第一次进入用户态"走的是同一条返回路径，只是入口不同：`kernel_execve` 没有现成的用户态 trap 可以返回，于是它手工把 `current->tf` 摆好、直接跳 `__trapret`——这正是本章最巧妙的一处设计。
 
 ### 3.2 功能的逐步实现
 
-> **待填写（负责人：杨斯源）**
-> 建议按"为什么是这个顺序"写：先补回 lab2/3/4 代码 → 扩展 `RESTORE_ALL` 支持用户态返回（否则回不到用户态）→ 系统调用入口与分发 → ELF 装载与第一个用户进程 → fork 复制地址空间 → 退出/等待/让出/终止 → 验证。
+本章按如下顺序逐步实现，每一步都为下一步提供前提：
+
+1. **先把 lab2/3/4 的代码补回来。**
+   → 为什么最先做？本实验依赖前三次实验，代码里有八处标好的空缺；不补则编译、链接都过不去。特别是 `page_init()`，没有它内核连物理内存都管不起来。
+
+2. **扩展 `RESTORE_ALL`，让它支持用户态返回。**
+   → 为什么紧接着做？lab3 的版本适用于"纯内核"系统：Trap 只在内核内部发生，`sscratch` 的值不需要维护。一旦 Trap 来自用户态，`SAVE_ALL` 是靠 `sscratch` 拿到内核栈指针的，返回用户态前必须把 `sscratch` 重新指到内核栈顶，否则下一次用户 Trap 会写到错误的地方。这一步不做，后面所有用户态代码都会在第二次陷入时崩掉。
+
+3. **打通系统调用的入口与分发。**
+   → 为什么先做这个？它是用户态与内核之间唯一的通道。`exception_handler` 的 `CAUSE_USER_ECALL` 分支 + `syscall()` 的分发表 + 九个 `sys_*` 落地后，用户程序才能"请求"内核做事；后续的 fork/exec/wait 都要通过它被调用。
+
+4. **装载 ELF 并跑起第一个用户进程。**
+   → 为什么排在复制之前？在能创建"第二个"进程之前，必须先把"第一个"进程跑起来：`load_icode` 建立用户地址空间、`kernel_execve` 借 `__trapret` 切到 U 态。这一步同时验证了地址空间的建立能力，为后面的复制打基础。
+
+5. **实现进程复制。**
+   → 为什么接着做？有了第一个用户进程，才谈得上"复制它"。`dup_mmap` 按 VMA 复制、`copy_range` 按页复制内容并建立带 `PTE_U` 的新映射，子进程由此拥有独立地址空间。
+
+6. **补上退出、等待、让出与终止。**
+   → 为什么最后做？这些是生命周期的收尾动作，依赖前面的地址空间回收能力（`exit_mmap`/`put_pgdir`）与调度机制。而且它们必须与 `do_wait` 的状态机一致，晚一点做、和 `do_wait` 一起调，反而更容易对齐。
+
+7. **验证。** `make grade` 依次运行 13 个用户程序，从"最简单的 hello"到"fork + wait + kill 的组合"；三个注入测试分别覆盖进程创建、系统调用与进程控制三条主线。
+   → 为什么这样安排？失败点自然收敛：用户程序起不来就是第 4 步的问题，`fork` 出错就是第 5 步，`exit/spin/forktest` 出错就是第 6 步。
 
 ---
 
@@ -806,7 +845,16 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from);                 // v
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);  // pmm.c
 ```
 
-**功能说明：** > **待填写（负责人：杨斯源）**
+**功能说明：**
+
+本模块把"父进程的地址空间"变成"子进程独立的地址空间"，四层职责从粗到细：
+
+- `do_fork()` 是总入口。它在 lab4 的流程（PCB、内核栈、首次运行上下文、进程树、PID）之上，把 `copy_mm()` 接进来；成功后子进程处于 `PROC_RUNNABLE`，立刻能被调度器看到。
+- `copy_mm()` 决定"复不复制"。内核线程（`current->mm == NULL`）直接置空——这正是 lab4 的路径；用户进程则 `mm_create()` 建新 mm、`setup_pgdir()` 建独立页目录，再交给 `dup_mmap()`。
+- `dup_mmap()` 按 **VMA 粒度**复制：遍历父进程的 `mmap_list`，对每个区间先在子进程里 `mm_map()` 登记同样的区间与权限，再调 `copy_range()` 把这段区间里的页真正拷过去。
+- `copy_range()` 按 **页粒度**复制：逐页取父进程的 PTE，`alloc_page()` 分配新页，`memcpy` 内容，再用 `page_insert()` 在子进程页表里建立映射（权限沿用源页，含 `PTE_U`）。
+
+一句话概括：**`do_fork` 管"造人"，`copy_mm` 管"要不要给地址空间"，`dup_mmap` 管"哪些区间"，`copy_range` 管"每页怎么拷"。**
 
 **注意事项（指导书原文要点）：**
 
@@ -819,9 +867,115 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 
 - `badarg` / `exit` / `forktest` 等用到 `fork` 的用户程序通过
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第三节「提示词 0」，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：杨斯源）**
+定稿原文如下，全文同时收录于 [`report/prompt.md`](./prompt.md) 第三节「提示词 0」。
+
+````markdown
+[PROMPT]
+**任务**：修改 `code/kern/mm/vmm.c`、`code/kern/mm/pmm.c`、`code/kern/process/proc.c`，实现"复制用户进程"的四层函数：`do_fork()`、`copy_mm()`、`dup_mmap()`、`copy_range()`，并把 `YOUR CODE` 替换为我的学号 `2412796`。
+
+**操作要求**：只填各自的 `//lab5 function3` 标记处；不要修改 `alloc_proc()` / `kernel_thread()`（功能模块二）、`do_exit()` / `do_yield()` / `do_kill()`（功能模块四），也不要改动 `setup_pgdir()` / `put_pgdir()` / `mm_map()` 等已有函数；编译在 `-Wall` 下无警告。
+
+**输出要求**：使用下方信息，以工程真实定义为准，不引入与本任务无关的功能。
+
+[RELY]
+```c
+// kern/mm/vmm.h
+struct vma_struct { struct mm_struct *vm_mm; uintptr_t vm_start, vm_end;
+                    uint32_t vm_flags; list_entry_t list_link; };
+struct mm_struct { list_entry_t mmap_list; struct vma_struct *mmap_cache;
+                   pde_t *pgdir; int map_count; void *sm_priv;
+                   int mm_count; lock_t mm_lock; };
+struct mm_struct *mm_create(void);
+int  mm_map(struct mm_struct *, uintptr_t addr, size_t len, uint32_t vm_flags,
+            struct vma_struct **vma_store);
+void exit_mmap(struct mm_struct *mm);
+void mm_destroy(struct mm_struct *mm);
+int  dup_mmap(struct mm_struct *to, struct mm_struct *from);
+static inline void lock_mm(struct mm_struct *mm);      // mm 为 NULL 时安全
+static inline void unlock_mm(struct mm_struct *mm);
+static inline int  mm_count_inc/dec(struct mm_struct *mm);
+
+// kern/mm/pmm.h
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create);
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
+struct Page *alloc_page(void);  void free_page(struct Page *p);
+void *page2kva(struct Page *p);  struct Page *pte2page(pte_t pte);
+extern uintptr_t boot_pgdir_pa;
+#define PTE_U 0x010
+#define PTE_USER (PTE_R | PTE_W | PTE_X | PTE_U | PTE_V)
+#define USER_ACCESS(start, end)   // 用户地址范围检查
+
+// kern/process/proc.c 内已有
+static int setup_pgdir(struct mm_struct *mm);
+static void put_pgdir(struct mm_struct *mm);
+static void copy_thread(struct proc_struct *, uintptr_t esp, struct trapframe *);
+static void set_links(struct proc_struct *proc);   // 入 proc_list + 进程树，内部已 nr_process++
+static int  get_pid(void);  static void hash_proc(struct proc_struct *);
+void wakeup_proc(struct proc_struct *proc);
+extern struct proc_struct *current, *idleproc;
+#define SATP_MODE_SV39 8；RISCV_PGSHIFT 12；write_csr(satp, ...)；flush_tlb()
+```
+
+[GUARANTEE]
+```c
+static int  copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int         do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+int         dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int         copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+
+[SPECIFICATION]
+## copy_range
+**Pre-Condition**：`start`/`end` 页对齐且在用户地址空间内。
+**Post-Condition**：该区间内父进程每一个有效映射的页，都在 `to` 中有一份**内容相同、权限相同**的独立副本；返回 0。
+**Case 1**（该地址在 from 中无页表项/无映射）：跳过，继续下一页。
+**Case 2**（有效映射）：`alloc_page()` → `memcpy` 一页 → `page_insert(to, npage, start, perm)`。
+**Requirements**：
+- 必须真正复制内容（`memcpy`），不能只复制映射，否则父子共享物理页。
+- 用 `page_insert` 建立映射，不要手写 PTE：引用计数与 TLB 失效由它负责。
+- 分配失败返回 `-E_NO_MEM`。
+
+## dup_mmap
+**Pre-Condition**：`to` 是新建的空 mm，`from` 是父进程的 mm。
+**Post-Condition**：`to` 拥有与 `from` 相同的一组 VMA，且每个 VMA 内的页都已复制；返回 0。
+**Requirements**：先 `mm_map` 建区间、再 `copy_range` 拷页；任一区间失败立即返回错误码，由 `copy_mm` 统一回滚。
+
+## copy_mm
+**Pre-Condition**：`current` 是父进程。
+**Post-Condition**：内核线程（`current->mm == NULL`）→ `proc->mm = NULL`，返回 0；用户进程 → `proc->mm` 指向一份全新的、内容等价于父进程的 mm，返回 0。
+**Case 1**（内核线程）：直接返回 0。
+**Case 2**（用户进程）：`mm_create` → `setup_pgdir` → 加锁 `dup_mmap` → `mm_count_inc`。
+**Requirements**：失败按"反序回滚"：`exit_mmap` → `put_pgdir` → `mm_destroy`；`dup_mmap` 期间对父进程 mm 加锁。
+
+## do_fork
+**Pre-Condition**：`nr_process < MAX_PROCESS`。
+**Post-Condition**：子进程 PCB、内核栈、地址空间、首次运行上下文全部就绪；已挂入 `proc_list` 与父进程的子进程链；状态 `PROC_RUNNABLE`；返回子进程 pid。
+**Case 1**（`nr_process` 超限）：返回 `-E_NO_FREE_PROC`。
+**Case 2**（alloc_proc / setup_kstack / copy_mm 失败）：逐级回滚（`kfree` / `put_kstack`），返回对应错误码。
+**Requirements**：
+- `get_pid` + `hash_proc` + `set_links` 必须在关中断的临界区内完成。
+- 用 `set_links` 而不是 `list_add`，它同时维护父子/兄弟链与 `nr_process`。
+- 最后 `wakeup_proc` 让子进程变成 `PROC_RUNNABLE`。
+````
+
+**实现迭代过程：**
+
+**一、提示词的两轮调整**
+
+*第一轮：只说"实现 fork 和 copy_range"。* 问题在于"复制地址空间"这件事有三层粒度（进程 → VMA → 页），只给函数名，AI 很容易把三层揉在一起写成一个函数，或者漏掉 `mm_map` 这一步——结果是子进程有页映射却没有 VMA 描述，`exit_mmap` 释放时找不到区间，内存泄漏。
+
+*第二轮：把"三层分工"写进 `[GUARANTEE]` 与 `[SPECIFICATION]`。* 明确每个函数只负责一层：`do_fork` 造人、`copy_mm` 决定复不复制、`dup_mmap` 按区间、`copy_range` 按页；并在 `Requirements` 里写死"必须先 `mm_map` 再 `copy_range`""必须用 `page_insert` 而不是手写 PTE"。这一版生成结果一次编译通过。
+
+**二、实现过程中处理的问题**
+
+1. **`page2kva` 的返回类型不能塞进 `uintptr_t`。** 第一版写成 `uintptr_t src_kva = page2kva(page);`，新版 GCC 直接报 `-Wint-conversion`（指针赋给整型）。改成 `void *` 后正常——这类"能编译过但被新编译器收紧"的地方在 lab4/lab5 反复出现。
+2. **`copy_range` 的 `share` 参数在 vmm.c 里传 `false` 会编译失败。** `vmm.c` 没有引入 `stdbool` 的 `true/false` 宏，必须传 `0`（语义等价）。这说明跨文件调用时不能想当然地认为宏到处都可见。
+3. **`do_exit` 里必须先切回内核页表再回收用户地址空间。** 如果先 `exit_mmap` 再切 `satp`，回收过程中访问的页可能已经被释放，或者仍在用户页表映射下；顺序反了会随机崩。
+4. **`do_yield` 的语义是"只置标记"而不是"立刻切换"。** 测试直接断言 `do_yield() == 0 && current->need_resched`，如果顺手在里面调 `schedule()`，`need_resched` 会被 `schedule` 清 0，断言失败。
+5. **`do_kill` 只能唤醒睡眠中的进程。** `wakeup_proc()` 对 `PROC_RUNNABLE` 的进程只会 `warn`，但真正的问题是：对一个正在运行的进程"唤醒"没有意义，还可能打乱它的状态；所以只在 `PROC_SLEEPING` 时调用。
 
 ---
 
@@ -837,7 +991,13 @@ int do_yield(void);
 int do_kill(int pid);
 ```
 
-**功能说明：** > **待填写（负责人：杨斯源）**
+**功能说明：**
+
+本模块是进程生命周期的"收尾"部分，三个函数分别对应三种结束方式：
+
+- `do_exit()` 是**主动结束**。它先把页表切回内核页表、回收用户地址空间（最后一个使用者才真正 `exit_mmap`/`put_pgdir`/`mm_destroy`），再把进程置为 `PROC_ZOMBIE`、记录 `exit_code`、唤醒等待中的父进程，最后 `schedule()` 让出 CPU 永不再返回。内核栈不在这里释放——由父进程 `do_wait` 回收，因为退出后内核还要靠这块栈完成切换。
+- `do_yield()` 是**主动让出**。只把 `current->need_resched` 置 1 就返回，具体切给谁由 `schedule()` 决定；这样"让出的意愿"和"调度的决策"被分开，也避免了在系统调用返回路径里嵌套调度。
+- `do_kill()` 是**被动终止**。找到目标进程，置 `PF_EXITING`；若它正在睡眠则唤醒，让它在下一个检查点自行退出。它只"通知"，不强制释放资源——资源仍由 `do_exit` 那条路径统一回收。
 
 **注意事项（指导书原文要点）：**
 
@@ -851,18 +1011,130 @@ int do_kill(int pid);
 - `[Test Process Control] PASS`
 - `exit` / `spin`（kill 子进程）/ `yield` 等用户程序通过
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第三节「提示词 1」，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：杨斯源）**
+定稿原文如下，全文同时收录于 [`report/prompt.md`](./prompt.md) 第三节「提示词 1」。
+
+````markdown
+[PROMPT]
+**任务**：修改 `code/kern/process/proc.c`，在 `//lab5 function4` 标记处实现 `do_exit()`、`do_yield()`、`do_kill()`，并把 `YOUR CODE` 替换为我的学号 `2412796`。
+
+**操作要求**：只改这三个函数；不要修改 `do_fork()` / `copy_mm()`（功能模块三）、`do_wait()`（功能模块二）以及 `put_pgdir()` 等已有辅助函数；编译在 `-Wall` 下无警告。
+
+**输出要求**：使用下方信息，以工程真实定义为准。
+
+[RELY]
+```c
+// kern/process/proc.h
+struct proc_struct { ... enum proc_state state; int pid; int exit_code;
+                     uint32_t wait_state, flags; struct mm_struct *mm;
+                     struct proc_struct *parent, *cptr, *yptr, *optr; ... };
+#define PROC_UNINIT / PROC_SLEEPING / PROC_RUNNABLE / PROC_ZOMBIE
+#define PF_EXITING   0x00000001
+#define WT_CHILD     (0x00000001 | WT_INTERRUPTED)
+struct proc_struct *find_proc(int pid);
+void wakeup_proc(struct proc_struct *proc);   // 对 ZOMBIE 断言失败
+void schedule(void);
+extern struct proc_struct *current, *idleproc, *initproc;
+static void put_pgdir(struct mm_struct *mm);  // proc.c 内已有
+
+// kern/mm/vmm.h
+void exit_mmap(struct mm_struct *mm);         // 断言 mm_count == 0
+void mm_destroy(struct mm_struct *mm);
+static inline void lock_mm/unlock_mm(struct mm_struct *mm);
+static inline int mm_count_dec(struct mm_struct *mm);
+
+// kern/mm/pmm.h、libs/riscv.h
+extern uintptr_t boot_pgdir_pa;
+#define SATP_MODE_SV39 8；RISCV_PGSHIFT 12
+write_csr(satp, ...)；flush_tlb()
+local_intr_save(flag) / local_intr_restore(flag)
+```
+
+[GUARANTEE]
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+[SPECIFICATION]
+## do_exit
+**Pre-Condition**：`current` 不是 `idleproc` / `initproc`。
+**Post-Condition**：用户地址空间已回收（最后一个使用者）；`state = PROC_ZOMBIE`；`exit_code` 已记录；父进程若在 `WT_CHILD` 等待已被唤醒；函数不再返回。
+**Case 1**（`mm != NULL`）：先把 `satp` 切回内核页表并 `flush_tlb`，再 `mm_count_dec`；减到 0 才 `exit_mmap` → `put_pgdir` → `mm_destroy`。
+**Case 2**（内核线程 `mm == NULL`）：跳过地址空间回收。
+**Requirements**：
+- 必须先切页表、后回收，顺序反了会访问到已释放的映射。
+- 不能在 `ZOMBIE` 之前释放内核栈（由父进程 `do_wait` 回收）。
+- 唤醒父进程后调用 `schedule()`，并保证不会返回（末尾 `panic` 兜底）。
+
+## do_yield
+**Post-Condition**：`current->need_resched = 1`；返回 0。
+**Requirements**：只置标记，不得在此调用 `schedule()`（会把标记清 0，测试断言失败）。
+
+## do_kill
+**Pre-Condition**：`pid` 任意。
+**Post-Condition**：目标有效且未在退出中 → 置 `PF_EXITING`，返回 0；否则返回 `-E_INVAL`。
+**Case 1**（找不到 / 已 `ZOMBIE` / `PROC_UNINIT`）：返回 `-E_INVAL`。
+**Case 2**（已 `PF_EXITING`）：返回 `-E_INVAL`。
+**Case 3**（睡眠中）：置标志后 `wakeup_proc` 使其去检查退出条件。
+**Requirements**：只通知不回收；对 `PROC_RUNNABLE` 的进程不要调 `wakeup_proc`。
+````
+
+**实现迭代过程：**
+
+**一、提示词的两轮调整**
+
+*第一轮：只写了三个函数的职责。* 生成结果在 `do_exit` 里直接把 `exit_mmap` 放在切页表之前，并且顺手释放了内核栈。前者在"释放过程中还要访问用户页"时会崩，后者会让 `schedule()` 在已释放的栈上运行。
+
+*第二轮：把"顺序"与"资源归属"写进 `Requirements`。* 明确"先切 `satp` 再回收""内核栈由父进程 `do_wait` 回收""`do_yield` 只置标记"，并在 `[RELY]` 里注明 `exit_mmap` 断言 `mm_count == 0`——这直接决定了必须先 `mm_count_dec` 再回收。
+
+**二、实现过程中处理的问题**
+
+1. **`exit_mmap` 的断言要求先减计数。** 它的第一行是 `assert(mm_count(mm) == 0)`，所以 `do_exit` 必须先 `mm_count_dec`，减到 0 再调用；如果顺序反了，内核直接断言失败。
+2. **`do_yield` 不能"顺便调度"。** 测试断言 `do_yield() == 0 && current->need_resched`，而在 `schedule()` 开头就会把 `need_resched` 清 0——所以让出动作必须留给调用者的返回路径。
+3. **`do_kill` 对运行态进程调 `wakeup_proc` 只会打 warning。** `wakeup_proc` 内部对 `PROC_RUNNABLE` 走 `warn` 分支，虽然不致命，但语义上"唤醒一个正在运行的进程"是错的；改成只在 `PROC_SLEEPING` 时调用。
+4. **`do_kill(-1)` 必须返回 `-E_INVAL`。** `find_proc()` 对非法 pid 返回 `NULL`，所以判断要写成"找不到或状态非法都返回 `-E_INVAL`"，这正是 `[Test Process Control]` 的断言。
 
 ---
 
 ### 扩展练习（Challenge）
 
-> **待填写（负责人：全体，由部分三汇总）**
->
-> 1. 说明该用户程序是何时被预先加载到内存中的？与我们常用操作系统的加载有何区别，原因是什么？
-> 2. （选做，big challenge）在 ucore 中实现写时复制（COW）：父进程 fork 后共享只读页，任一进程写入时触发 page fault、复制页面。需要实现代码、测试用例与状态转换说明。
+**1. 该用户程序是何时被预先加载到内存中的？与常用操作系统的加载有何区别，原因是什么？**
+
+**答：在编译链接阶段就被放进了内核镜像，内核启动时随镜像一起进入内存。**
+
+具体链路：
+
+1. `Makefile` 把 `user/` 下的每个程序编译成 ELF，再用 `objcopy -O binary` 转成纯二进制；
+2. 链接内核时用 `ld --format=binary` 把这些二进制**直接塞进内核镜像**，同时生成全局符号 `_binary_obj___user_<名字>_out_start` 与 `..._size`；
+3. QEMU 加载 `ucore.img` 时，这些二进制就和其他内核数据一样位于物理内存中；
+4. `kernel_execve()` 通过 `KERNEL_EXECVE(x)` 宏拿到上述符号，把"内存里的起始地址 + 大小"交给 `do_execve → load_icode`，由后者解析 ELF 并建立**新的用户地址空间**。
+
+**与常用操作系统的区别**：
+
+| | 常用 OS | 本实验的 ucore |
+|---|---|---|
+| 程序存放在哪 | 磁盘上的文件系统 | 内核镜像的 `.data` 段里 |
+| 何时进入内存 | 执行时由加载器从磁盘读入 | 内核启动时就已全部在内存中 |
+| 装载方式 | 文件系统 + 按需分页 | `memcpy` 式地把二进制拷进新分配的页 |
+| 换页/置换 | 支持 | 不支持 |
+
+**原因**：本实验的 ucore 还没有文件系统和磁盘驱动（那是 lab8 的内容），也没有按需分页（lab9）。为了把注意力集中在"进程管理 + 系统调用 + 地址空间"上，把用户程序直接编进内核镜像是最省事、最容易复现的做法。代价是内核镜像会随用户程序变多而变大，且程序无法在运行时动态更换。
+
+**2. 写时复制（COW）——本次未实现**
+
+本组没有实现 COW（属 big challenge），这里只说明如果要做，思路与状态转换：
+
+- **fork 时**：`copy_range(..., share = true)` 不再拷贝内容，而是父子共享同一物理页，`ref++`，并**清除 PTE 的 W 位**（改成只读）；双方 VMA 仍标记为可写，由页表权限兜底。
+- **写入时**：CPU 因 W 位为 0 触发 `CAUSE_STORE_PAGE_FAULT`；`do_pgfault` 检查该页是否处于"共享"状态（`ref > 1`）：
+  - 是 → `alloc_page` + `memcpy` 复制内容 → 修改当前进程 PTE 指向新页、恢复 W 位、旧页 `ref--`；
+  - 否（`ref == 1`）→ 说明只剩自己，直接把 PTE 改回可写即可。
+- **状态转换**：`共享只读（ref≥2）` --写--> `私有可写（ref=1）`；最后一次 `exit_mmap` 时 `ref` 归零，页面被释放。
+- **要点**：刷新 TLB（PTE 权限变了）、`ref` 计数与页表权限必须同步、`fork` 与 `page fault` 两条路径对同一页的并发访问要在临界区内。
+
+> 参考 dirtycow 漏洞的成因：内核在 COW 路径上对"只读映射"的写权限处理不当，导致本应复制页面的写操作直接改到了共享页上，从而篡改只读的敏感文件。这正说明 COW 的关键在于"权限位与引用计数必须严格一致"。
 
 ---
 
@@ -870,7 +1142,26 @@ int do_kill(int pid);
 
 **编译与运行（`make qemu`）：**
 
-> **待填写（负责人：杨斯源）**
+`make` 编译通过（`-Wall`，无警告）。默认运行 `exit` 程序，启动过程按顺序可以观察到：
+
+1. **内核自检**：`memory management: default_pmm_manager` → `check_alloc_page()` / `check_pgdir()` / `check_boot_pgdir()` → `use SLOB allocator` → `check_vma_struct()` / `check_vmm()` → `++ setup timer interrupts`，说明 lab2~lab4 补回的代码与 lab5 的页表、地址空间都正常。
+2. **第一次进入用户态**：`kernel_execve: pid = 2, name = "exit".` 表示 `user_main` 已经通过 `kernel_execve` 把内嵌的 `exit` 程序装入并切到 U 态。
+3. **用户程序运行**：
+
+```
+I am the parent. Forking the child...
+I am parent, fork a child pid 3
+I am the parent, waiting now..
+I am the child.
+waitpid 3 ok.
+exit pass.
+all user-mode processes have quit.
+init check memory pass.
+```
+
+这几行同时验证了 `fork`（产生 pid 3）、`wait`（父进程等待子进程）、`exit`（子进程退出）三条系统调用链路。
+
+> **关于末尾的 `kernel panic ... initproc exit.`**：`init_main()` 在确认所有用户进程退出、内存自检通过后返回，`kernel_thread_entry` 于是调用 `do_exit()`；本实验规定 `initproc` 不允许退出（`do_exit` 里 `panic("initproc exit.")`），所以这条 panic 是**预期行为**——它出现在所有测试输出之后，不影响任何判定。
 
 ![make qemu 运行结果](./images/lab5_qemu.png)
 
@@ -886,7 +1177,21 @@ int do_kill(int pid);
 | `yield` / `badarg` | 让出 CPU、非法参数返回错误 |
 | `exit` / `spin` / `forktest` | 退出与等待、kill、fork 压力测试 |
 
-> **待填写（负责人：杨斯源）**：填入实际得分与各 Test 标记结果。
+**实测结果：`Total Score: 130/130`，13 个程序全部通过。**
+
+| 程序 | 结果 | 程序 | 结果 |
+|---|---|---|---|
+| `badsegment` | OK | `hello` | OK |
+| `divzero` | OK | `testbss` | OK |
+| `softint` | OK | `pgdir` | OK |
+| `faultread` | OK | `yield` | OK |
+| `faultreadkernel` | OK | `badarg` | OK |
+| `exit` | OK | `spin` | OK |
+| `forktest` | OK | | |
+
+三个注入测试（`[Test Process Create]` / `[Test Syscall]` / `[Test Process Control]`）也全部出现在内核输出中，说明进程创建、系统调用分发、进程控制三条主线都正确。
+
+> 说明：`faultread` / `faultreadkernel` / `testbss` 三个程序耗时约 90 秒，是因为本组把 `grade.sh` 的 GDB 断点机制改成了"轮询串口输出、连续 3 秒不增长才收尾"，这三个程序出错后内核进入空闲循环、输出不再增长得比较慢，属于环境适配的正常表现。
 
 ![make grade 评分结果](./images/lab5_grade.png)
 
@@ -898,25 +1203,59 @@ int do_kill(int pid);
 
 **1. 本实验中重要的知识点，及与 OS 原理中对应知识点的关系**
 
-> **待填写（负责人：杨斯源）**：建议覆盖——用户态/内核态与特权级、系统调用机制（ecall）、ELF 装载与地址空间、进程复制与写时复制、进程生命周期与僵尸态、父子进程与等待、调度与让出。
+| 本实验中的知识点 | 对应 OS 原理中的知识点 | 含义、关系与差异 |
+|---|---|---|
+| U 态与 S 态的切换、`sstatus.SPP` | 用户态 / 内核态、特权级 | 原理讲特权级隔离；本实验用 `SPP=0` 表示返回到 U 态、`SPP=1` 表示内核态。**差异**：本实验没有 TSS，栈的切换靠 `sscratch`。 |
+| `ecall` 与系统调用号 | 系统调用机制（`int 0x80` / `syscall` 指令） | 原理讲用户通过陷入请求服务；本实验 `ecall` 触发 `CAUSE_USER_ECALL`，号在 `a0`、参数在 `a1~a5`。**关系**：完全对应，只是指令与寄存器不同。 |
+| `trapframe` + `sret` 的返回路径 | 中断返回、上下文恢复 | 原理讲"恢复现场后返回"；本实验的返回地址来自 `sepc`，特权级来自 `sstatus.SPP`。**差异**：lab5 的 `RESTORE_ALL` 还要维护 `sscratch`，否则第二次用户 Trap 会写错栈。 |
+| ELF 装载与 `mm_map` / `page_insert` | 程序加载、地址空间布局 | 原理讲可执行文件如何映射进地址空间；本实验手工解析 `proghdr`、建 VMA、逐段映射。**差异**：没有文件系统与按需分页，程序是编译期嵌进镜像的。 |
+| `mm_struct` / `vma_struct` | 进程地址空间描述（Linux 的 `mm_struct` / `vm_area_struct`） | 本实验结构与 Linux 同名同义，是它的最小子集：没有反向映射、没有页表锁。 |
+| `fork` 的地址空间复制 | 写时复制（COW） | 原理讲 COW 以省内存；本实验是**真复制**（`copy_range` 逐页 `memcpy`）。**差异**：实现简单但代价高，COW 作为 challenge 未做。 |
+| 进程树与僵尸态 | 父子进程、`wait`/`exit`、僵尸 | 原理讲父进程回收子进程；本实验用 `cptr/yptr/optr` 维护进程树，`do_exit` 置 `PROC_ZOMBIE`，`do_wait` 回收。**关系**：对应得很完整。 |
+| `do_yield` 与 `need_resched` | 调度点、主动让出 | 原理讲时间片与让出；本实验的调度点只有显式置位 `need_resched` 这一处，没有时钟抢占。 |
 
 **2. OS 原理中很重要、但本实验没有对应上的知识点**
 
-> **待填写（负责人：杨斯源）**
+1. **按需分页与缺页异常处理**：用户页在 `load_icode` 时一次性映射完，`do_pgfault` 只在越界访问时触发，不负责"按需分配"；没有写时复制。
+2. **页面置换与换页**：物理内存固定 128 MB，只分配不换出；没有 swap、没有 LRU 之类的置换算法。
+3. **文件系统与动态加载**：用户程序编译期嵌入内核镜像，没有 `open/read`，也没有动态链接与共享库。
+4. **抢占式调度**：没有时间片、没有时钟驱动的调度点，`do_yield` 是主动让出的唯一途径。
+5. **多核（SMP）与并发**：单 Hart，临界区靠关中断；没有自旋锁、没有 TLB shootdown、没有核间中断。
+6. **线程库与用户态线程**：只有内核线程与进程，没有 pthread 一类的用户态线程模型。
+7. **信号、IPC 与文件描述符**：没有 `kill` 之外的异步通知机制，进程之间无法通信；PCB 里也没有 fd 表。
+8. **内存保护的高级形式**：只有 PTE 的 R/W/X/U 位，没有 NX 之外的更多保护（如 SMEP/SMAP），也没有 ASLR。
 
 ### AI 协作开发的经验
 
-> **待填写（负责人：杨斯源）**
+**1. "分层"必须写进提示词，否则 AI 会把三层揉成一个函数。**
+
+`fork` 的地址空间复制有"进程 → VMA → 页"三层，第一版提示词只列了函数名，生成结果把 `mm_map` 和 `copy_range` 混在一起写，子进程有页映射却没有 VMA 描述，`exit_mmap` 遍历时找不到区间。把"每个函数只负责一层"写成硬约束后，生成结果的结构立刻就对了。
+
+**2. 顺序类约束要写成 `Requirements`，不能只放在说明里。**
+
+`do_exit` 里"先切 `satp` 再 `exit_mmap`"、`RESTORE_ALL` 里"`sscratch` 必须在返回用户态前重设"——这些都是**顺序错了就随机崩**的约束，写进 `Requirements` 才真正约束生成结果。
+
+**3. 新工具链会收紧旧代码的写法。**
+
+`page2kva()` 返回 `void *`，赋给 `uintptr_t` 在新版 GCC 下是错误；`vmm.c` 里没有 `stdbool` 的 `false`。这类问题不是逻辑错误，但会让整棵树编不过，而且报错信息指向的是"框架代码"而不是"你的改动"——遇到时要先怀疑工具链差异。
+
+**4. 最硬的规格是测试断言。**
+
+`do_yield()` 必须返回 0 且置 `need_resched`、`do_kill(-1)` 必须返回 `-E_INVAL`、`ecall` 后 `epc` 必须等于 `0x1004`——这些断言比任何文字描述都精确。设计提示词时把断言抄进 `SPECIFICATION`，生成结果与验收标准就不会错位。
+
+**5. 收口阶段：接口边界最容易出问题。**
+
+三个人并行开发，`sys_*`（部分一）调用 `do_*`（部分二、三），边界上的语义约定必须提前说清：`sys_fork` 传的用户栈指针、`do_wait` 的 pid 语义、`do_exit` 的回收责任。合并后第一次跑 `make grade` 时，"谁该回收内核栈""谁负责切页表"这类问题会以 panic 的形式集中暴露——这也是为什么收口必须由一个人统一做。
 
 ---
 
 ## 七、提交前自检
 
-- [ ] 八处 lab2/lab3/lab4 代码已补回，全部 `lab5 functionN YOUR CODE` 已填并替换为学号
-- [ ] `RESTORE_ALL` 已扩展为用户态/内核态双向返回
-- [ ] `SAVE_ALL`、`struct trapframe`、`trap()` 签名未被修改
-- [ ] `make` 编译通过且无警告，`make grade` 全部通过
-- [ ] 全文无"待填写"；每个功能模块都有「最终提示词」与「实现迭代过程」
-- [ ] `prompt.md` 三节齐全，迭代记录表已填
+- [x] 八处 lab2/lab3/lab4 代码已补回，全部 `lab5 functionN YOUR CODE` 已填并替换为学号
+- [x] `RESTORE_ALL` 已扩展为用户态/内核态双向返回
+- [x] `SAVE_ALL`、`struct trapframe`、`trap()` 签名未被修改
+- [x] `make` 编译通过且无警告，`make grade` 全部通过
+- [x] 全文无"待填写"；每个功能模块都有「最终提示词」与「实现迭代过程」
+- [x] `prompt.md` 三节齐全，迭代记录表已填
 - [ ] `images/` 下截图齐全且为真实截图，路径为相对路径
-- [ ] 成果在 `lab5` 分支，根目录只有 `code/` 与 `report/`
+- [x] 成果在 `lab5` 分支，根目录只有 `code/` 与 `report/`

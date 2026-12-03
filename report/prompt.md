@@ -622,29 +622,178 @@ int do_wait(int pid, int *code_store);
 
 ````markdown
 [PROMPT]
+**任务**：修改 `code/kern/mm/vmm.c`、`code/kern/mm/pmm.c`、`code/kern/process/proc.c`，实现"复制用户进程"的四层函数：`do_fork()`、`copy_mm()`、`dup_mmap()`、`copy_range()`，并把 `YOUR CODE` 替换为我的学号 `2412796`。
+
+**操作要求**：只填各自的 `//lab5 function3` 标记处；不要修改 `alloc_proc()` / `kernel_thread()`（功能模块二）、`do_exit()` / `do_yield()` / `do_kill()`（功能模块四），也不要改动 `setup_pgdir()` / `put_pgdir()` / `mm_map()` 等已有函数；编译在 `-Wall` 下无警告。
+
+**输出要求**：使用下方信息，以工程真实定义为准，不引入与本任务无关的功能。
 
 [RELY]
+```c
+// kern/mm/vmm.h
+struct vma_struct { struct mm_struct *vm_mm; uintptr_t vm_start, vm_end;
+                    uint32_t vm_flags; list_entry_t list_link; };
+struct mm_struct { list_entry_t mmap_list; struct vma_struct *mmap_cache;
+                   pde_t *pgdir; int map_count; void *sm_priv;
+                   int mm_count; lock_t mm_lock; };
+struct mm_struct *mm_create(void);
+int  mm_map(struct mm_struct *, uintptr_t addr, size_t len, uint32_t vm_flags,
+            struct vma_struct **vma_store);
+void exit_mmap(struct mm_struct *mm);
+void mm_destroy(struct mm_struct *mm);
+int  dup_mmap(struct mm_struct *to, struct mm_struct *from);
+static inline void lock_mm(struct mm_struct *mm);      // mm 为 NULL 时安全
+static inline void unlock_mm(struct mm_struct *mm);
+static inline int  mm_count_inc/dec(struct mm_struct *mm);
+
+// kern/mm/pmm.h
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+pte_t *get_pte(pde_t *pgdir, uintptr_t la, bool create);
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
+struct Page *alloc_page(void);  void free_page(struct Page *p);
+void *page2kva(struct Page *p);  struct Page *pte2page(pte_t pte);
+extern uintptr_t boot_pgdir_pa;
+#define PTE_U 0x010
+#define PTE_USER (PTE_R | PTE_W | PTE_X | PTE_U | PTE_V)
+#define USER_ACCESS(start, end)   // 用户地址范围检查
+
+// kern/process/proc.c 内已有
+static int setup_pgdir(struct mm_struct *mm);
+static void put_pgdir(struct mm_struct *mm);
+static void copy_thread(struct proc_struct *, uintptr_t esp, struct trapframe *);
+static void set_links(struct proc_struct *proc);   // 入 proc_list + 进程树，内部已 nr_process++
+static int  get_pid(void);  static void hash_proc(struct proc_struct *);
+void wakeup_proc(struct proc_struct *proc);
+extern struct proc_struct *current, *idleproc;
+#define SATP_MODE_SV39 8；RISCV_PGSHIFT 12；write_csr(satp, ...)；flush_tlb()
+```
 
 [GUARANTEE]
+```c
+static int  copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int         do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+int         dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int         copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
 
 [SPECIFICATION]
+## copy_range
+**Pre-Condition**：`start`/`end` 页对齐且在用户地址空间内。
+**Post-Condition**：该区间内父进程每一个有效映射的页，都在 `to` 中有一份**内容相同、权限相同**的独立副本；返回 0。
+**Case 1**（该地址在 from 中无页表项/无映射）：跳过，继续下一页。
+**Case 2**（有效映射）：`alloc_page()` → `memcpy` 一页 → `page_insert(to, npage, start, perm)`。
+**Requirements**：
+- 必须真正复制内容（`memcpy`），不能只复制映射，否则父子共享物理页。
+- 用 `page_insert` 建立映射，不要手写 PTE：引用计数与 TLB 失效由它负责。
+- 分配失败返回 `-E_NO_MEM`。
+
+## dup_mmap
+**Pre-Condition**：`to` 是新建的空 mm，`from` 是父进程的 mm。
+**Post-Condition**：`to` 拥有与 `from` 相同的一组 VMA，且每个 VMA 内的页都已复制；返回 0。
+**Requirements**：先 `mm_map` 建区间、再 `copy_range` 拷页；任一区间失败立即返回错误码，由 `copy_mm` 统一回滚。
+
+## copy_mm
+**Pre-Condition**：`current` 是父进程。
+**Post-Condition**：内核线程（`current->mm == NULL`）→ `proc->mm = NULL`，返回 0；用户进程 → `proc->mm` 指向一份全新的、内容等价于父进程的 mm，返回 0。
+**Case 1**（内核线程）：直接返回 0。
+**Case 2**（用户进程）：`mm_create` → `setup_pgdir` → 加锁 `dup_mmap` → `mm_count_inc`。
+**Requirements**：失败按"反序回滚"：`exit_mmap` → `put_pgdir` → `mm_destroy`；`dup_mmap` 期间对父进程 mm 加锁。
+
+## do_fork
+**Pre-Condition**：`nr_process < MAX_PROCESS`。
+**Post-Condition**：子进程 PCB、内核栈、地址空间、首次运行上下文全部就绪；已挂入 `proc_list` 与父进程的子进程链；状态 `PROC_RUNNABLE`；返回子进程 pid。
+**Case 1**（`nr_process` 超限）：返回 `-E_NO_FREE_PROC`。
+**Case 2**（alloc_proc / setup_kstack / copy_mm 失败）：逐级回滚（`kfree` / `put_kstack`），返回对应错误码。
+**Requirements**：
+- `get_pid` + `hash_proc` + `set_links` 必须在关中断的临界区内完成。
+- 用 `set_links` 而不是 `list_add`，它同时维护父子/兄弟链与 `nr_process`。
+- 最后 `wakeup_proc` 让子进程变成 `PROC_RUNNABLE`。
 ````
 
 ### 提示词 1：实现 `do_exit()` / `do_yield()` / `do_kill()`
 
 ````markdown
 [PROMPT]
+**任务**：修改 `code/kern/process/proc.c`，在 `//lab5 function4` 标记处实现 `do_exit()`、`do_yield()`、`do_kill()`，并把 `YOUR CODE` 替换为我的学号 `2412796`。
+
+**操作要求**：只改这三个函数；不要修改 `do_fork()` / `copy_mm()`（功能模块三）、`do_wait()`（功能模块二）以及 `put_pgdir()` 等已有辅助函数；编译在 `-Wall` 下无警告。
+
+**输出要求**：使用下方信息，以工程真实定义为准。
 
 [RELY]
+```c
+// kern/process/proc.h
+struct proc_struct { ... enum proc_state state; int pid; int exit_code;
+                     uint32_t wait_state, flags; struct mm_struct *mm;
+                     struct proc_struct *parent, *cptr, *yptr, *optr; ... };
+#define PROC_UNINIT / PROC_SLEEPING / PROC_RUNNABLE / PROC_ZOMBIE
+#define PF_EXITING   0x00000001
+#define WT_CHILD     (0x00000001 | WT_INTERRUPTED)
+struct proc_struct *find_proc(int pid);
+void wakeup_proc(struct proc_struct *proc);   // 对 ZOMBIE 断言失败
+void schedule(void);
+extern struct proc_struct *current, *idleproc, *initproc;
+static void put_pgdir(struct mm_struct *mm);  // proc.c 内已有
+
+// kern/mm/vmm.h
+void exit_mmap(struct mm_struct *mm);         // 断言 mm_count == 0
+void mm_destroy(struct mm_struct *mm);
+static inline void lock_mm/unlock_mm(struct mm_struct *mm);
+static inline int mm_count_dec(struct mm_struct *mm);
+
+// kern/mm/pmm.h、libs/riscv.h
+extern uintptr_t boot_pgdir_pa;
+#define SATP_MODE_SV39 8；RISCV_PGSHIFT 12
+write_csr(satp, ...)；flush_tlb()
+local_intr_save(flag) / local_intr_restore(flag)
+```
 
 [GUARANTEE]
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
 
 [SPECIFICATION]
+## do_exit
+**Pre-Condition**：`current` 不是 `idleproc` / `initproc`。
+**Post-Condition**：用户地址空间已回收（最后一个使用者）；`state = PROC_ZOMBIE`；`exit_code` 已记录；父进程若在 `WT_CHILD` 等待已被唤醒；函数不再返回。
+**Case 1**（`mm != NULL`）：先把 `satp` 切回内核页表并 `flush_tlb`，再 `mm_count_dec`；减到 0 才 `exit_mmap` → `put_pgdir` → `mm_destroy`。
+**Case 2**（内核线程 `mm == NULL`）：跳过地址空间回收。
+**Requirements**：
+- 必须先切页表、后回收，顺序反了会访问到已释放的映射。
+- 不能在 `ZOMBIE` 之前释放内核栈（由父进程 `do_wait` 回收）。
+- 唤醒父进程后调用 `schedule()`，并保证不会返回（末尾 `panic` 兜底）。
+
+## do_yield
+**Post-Condition**：`current->need_resched = 1`；返回 0。
+**Requirements**：只置标记，不得在此调用 `schedule()`（会把标记清 0，测试断言失败）。
+
+## do_kill
+**Pre-Condition**：`pid` 任意。
+**Post-Condition**：目标有效且未在退出中 → 置 `PF_EXITING`，返回 0；否则返回 `-E_INVAL`。
+**Case 1**（找不到 / 已 `ZOMBIE` / `PROC_UNINIT`）：返回 `-E_INVAL`。
+**Case 2**（已 `PF_EXITING`）：返回 `-E_INVAL`。
+**Case 3**（睡眠中）：置标志后 `wakeup_proc` 使其去检查退出条件。
+**Requirements**：只通知不回收；对 `PROC_RUNNABLE` 的进程不要调 `wakeup_proc`。
 ````
 
 **生成的代码出了什么问题、怎么解决的：**
 
-> **待填写（负责人：杨斯源）**
+**提示词的两轮调整**
+
+*第一轮：只给函数名。* 生成的代码把“建 VMA”“拷页”“建映射”揉在一起，子进程有页表项却没有 VMA 描述，`exit_mmap` 遍历时找不到区间。
+
+*第二轮：把三层分工写死。* 在 `[GUARANTEE]` 与 `[SPECIFICATION]` 中明确 `do_fork` 造人、`copy_mm` 决定是否复制、`dup_mmap` 按 VMA、`copy_range` 按页；并加硬约束“必须先 `mm_map` 再 `copy_range`”“必须用 `page_insert` 而不是手写 PTE”。
+
+**实际遇到的问题**
+
+1. `page2kva()` 返回 `void *`，赋给 `uintptr_t` 在新版 GCC 下报 `-Wint-conversion`，改成 `void *` 即可。
+2. `vmm.c` 里没有 `false` 定义（未引入 stdbool 宏），`copy_range(..., share)` 必须传 `0`。
+3. `do_exit` 必须先切回内核页表再 `exit_mmap`，顺序反了会访问已释放的页。
+4. `do_yield` 只置 `need_resched`，不能顺手 `schedule()`（会清掉标记，测试断言失败）。
+5. `do_kill` 只对 `PROC_SLEEPING` 的进程调用 `wakeup_proc`，否则触发 warn。
 
 ---
 
@@ -652,4 +801,5 @@ int do_wait(int pid, int *code_store);
 
 | 轮次 | 提示词 | 出现的问题 | 如何修改提示词解决 |
 |------|--------|-----------|-------------------|
-| 1 | | | |
+| 1 | 部分三 · 提示词 0（fork 与地址空间复制） | 只给函数名时，生成代码把 VMA、拷页、建映射揉在一起，子进程有页表项却无 VMA | 在 GUARANTEE/SPECIFICATION 里写死四层分工，并加“先 mm_map 再 copy_range”“用 page_insert”的硬约束 |
+| 2 | 部分三 · 提示词 1（退出与让出） | 生成代码在 do_exit 里先 exit_mmap 后切 satp；do_yield 里顺手调 schedule | 把“先切页表后回收”“只置标记不调度”写进 Requirements，并把测试断言抄进规格 |
