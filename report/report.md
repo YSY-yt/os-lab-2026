@@ -46,12 +46,18 @@
 
 **运行环境：**
 
-| 组件 | 版本 / 包名 |
-|------|-------------|
-| 操作系统 | Ubuntu 24.04.5 LTS（WSL2） |
-| 交叉编译器 | `riscv64-unknown-elf-gcc` 15.1.0 |
-| 模拟器 | `qemu-system-riscv64` 8.2.2（apt 包 `qemu-system-misc`） |
-| 调试器 | `gdb-multiarch` 15.1 |
+| 组件 | 版本 / 包名 | 用途 |
+|------|-------------|------|
+| 操作系统 | Ubuntu 24.04.5 LTS（WSL2） | 日常构建与测试 |
+| 交叉编译器 | `riscv64-unknown-elf-gcc` 15.1.0（`~/riscv-lab/riscv-elf-toolchains`） | `make qemu` / `make grade` |
+| 模拟器 | `qemu-system-riscv64` 8.2.2（apt 包 `qemu-system-misc`） | 日常运行 |
+| 调试器 | `gdb-multiarch` 15.1 | 客户机调试 |
+| 操作系统（§5.3 双 GDB） | Ubuntu 22.04（WSL2，主机名 `DESKTOP-R9J5KBR`） | 仅 §5.3 的宿主机视角调试 |
+| 交叉编译器（§5.3 双 GDB） | `riscv64-unknown-elf-gcc` 10.2.0 + binutils 2.35.1（apt 包 `gcc-riscv64-unknown-elf 10.2.0-0ubuntu1`） | 仅 §5.3 的内核构建 |
+| 模拟器（§5.3 双 GDB） | QEMU 8.2.2 源码构建（`--enable-debug`，保留符号） | 仅 §5.3 的宿主机 GDB 断点 |
+| 调试器（§5.3 双 GDB） | `gdb` 12.1（Ubuntu 22.04 apt） | 仅 §5.3 的宿主机 attach |
+
+> **两套工具链的说明**：日常构建用 15.1.0；§5.3 的双 GDB 调试为便于在 QEMU 内部按函数名下断点，另用 Ubuntu 22.04 的 apt 交叉工具链 10.2.0 重新构建了内核。两者编译同一份源码，**符号地址整体相差 `0xc4`**（如 `__alltraps`：`0xffffffffc0200d10` vs `0xffffffffc0200dd4`），相对布局完全一致（`__trapret - __alltraps = 0x70`、`sret = __trapret + 0x5a`），属于编译器代码生成差异。§5.3 中的绝对地址均对应 10.2.0 构建，复现时请以自己 `bin/kernel` 的 `nm` 输出与反汇编为准。
 
 **本实验做的环境适配**（与 lab2~lab4 同源，已提交在 `code/` 内）：
 
