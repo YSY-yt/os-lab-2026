@@ -1204,6 +1204,8 @@ init check memory pass.
 自动评分只能说明“结果对了”，不能说明“路径对了”。为了确认部分一实现的系统调用链路确实经过 `ecall → __alltraps → exception_handler → syscall → __trapret → sret`，本节用双 GDB 对一次用户态 `putc` 系统调用做了全程跟踪：客户机 GDB 看 ucore 的虚拟地址与寄存器，宿主机 GDB attach 到 QEMU 进程、看 QEMU 如何解释这条 `ecall`。
 
 > 说明：本节的双 GDB 调试在 Ubuntu 22.04 的源码构建 QEMU 8.2.2（`--enable-debug`）上完成——apt 版 QEMU 已剥离符号，只能看到地址，无法按 `riscv_cpu_do_interrupt` 等函数名下断点。其余 `make qemu` / `make grade` 测试使用环境表中的 Ubuntu 24.04 + apt QEMU。
+>
+> 本节所有图片均为该环境下实际运行的 xterm 终端窗口截图（三个 tmux 窗口分别对应终端 1/2/3），由 ImageMagick `import` 直接抓取窗口内容，未做重绘、拼接或手工改写。图中主机名为 WSL2 的 `DESKTOP-R9J5KBR`，宿主机栈帧中的 `clone3.S`/`pthread_create.c` 等路径也来自 WSL2 的 Ubuntu 22.04。
 
 **（1）三个终端的分工**
 
@@ -1264,7 +1266,7 @@ generate_exception(ctx, RISCV_EXCP_U_ECALL);
 2. **QEMU 侧解释 ecall**：客户机执行 `ecall` 后，宿主机 GDB 依次命中 `helper_raise_exception`、`riscv_raise_exception`、`riscv_cpu_do_interrupt`：
    - `helper_raise_exception`：`exception = 8`，`env->pc = 0x800104`，`env->priv = 0`；`bt` 显示调用者是 `code_gen_buffer → cpu_tb_exec`，说明这是 TCG 生成的代码在调用 helper。
    - `riscv_raise_exception`：同样的 `exception = 8`，调用链为 `helper_raise_exception → riscv_raise_exception`。
-   - `riscv_cpu_do_interrupt`：`bt` 显示由 `cpu_handle_exception` 进入。执行完该函数后：`sepc = 0x800104`、`scause = 0x8`、`env->pc = 0xffffffffc0200db4`、`priv = 1`、`SPP = 0`（陷入前是 U 态）、`SPIE = 1`、`SIE = 0`。`0xffffffffc0200db4` 正是 `obj/kernel.sym` 里的 `__alltraps`，与 `stvec` 一致。
+   - `riscv_cpu_do_interrupt`：`bt` 显示由 `cpu_handle_exception` 进入。执行完该函数后：`sepc = 0x800104`、`scause = 0x8`、`env->pc = 0xffffffffc0200dd4`、`priv = 1`、`SPP = 0`（陷入前是 U 态）、`SPIE = 1`、`SIE = 0`。`0xffffffffc0200dd4` 正是 `bin/kernel` 符号表里的 `__alltraps`，与 `stvec` 一致。
 
    ![图 5-2 宿主机 GDB 命中 helper_raise_exception](./images/lab5_gdb_02_helper.png)
 
@@ -1276,7 +1278,7 @@ generate_exception(ctx, RISCV_EXCP_U_ECALL);
 
    ![图 5-5 客户机 GDB 观察 syscall 分发与返回值](./images/lab5_gdb_05_syscall.png)
 
-4. **sret 返回用户态**：客户机在 `__trapret` 的 `sret`（`0xffffffffc0200e7e`）停下，此时 `sepc = 0x800108`；宿主机 GDB 在 `helper_sret` 入口看到 `env->pc` 为 sret 地址、`env->sepc = 0x800108`、`env->priv = 1`。执行到 `helper_sret` 的 `return retpc`（`op_helper.c:316`）后，`env->priv` 变为 `0`，`sepc` 保持 `0x800108`。客户机继续运行后停在 `0x800108`，`$sp = 0x7ffffe50`，即回到用户态、回到 `ecall` 的下一条指令。
+4. **sret 返回用户态**：客户机在 `__trapret` 的 `sret`（`0xffffffffc0200e9e`）停下，此时 `sepc = 0x800108`；宿主机 GDB 在 `helper_sret` 入口看到 `env->pc` 为 sret 地址、`env->sepc = 0x800108`、`env->priv = 1`。执行到 `helper_sret` 的 `return retpc`（`op_helper.c:316`）后，`env->priv` 变为 `0`，`sepc` 保持 `0x800108`。客户机继续运行后停在 `0x800108`，`$sp = 0x7ffffe50`，即回到用户态、回到 `ecall` 的下一条指令。
 
    ![图 5-6 宿主机 GDB 观察 helper_sret](./images/lab5_gdb_06_sret.png)
 
