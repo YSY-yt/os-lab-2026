@@ -1206,6 +1206,8 @@ init check memory pass.
 > 说明：本节的双 GDB 调试在 Ubuntu 22.04 的源码构建 QEMU 8.2.2（`--enable-debug`）上完成——apt 版 QEMU 已剥离符号，只能看到地址，无法按 `riscv_cpu_do_interrupt` 等函数名下断点。其余 `make qemu` / `make grade` 测试使用环境表中的 Ubuntu 24.04 + apt QEMU。
 >
 > 本节所有图片均为该环境下实际运行的 xterm 终端窗口截图（三个 tmux 窗口分别对应终端 1/2/3），由 ImageMagick `import` 直接抓取窗口内容，未做重绘、拼接或手工改写。图中主机名为 WSL2 的 `DESKTOP-R9J5KBR`，宿主机栈帧中的 `clone3.S`/`pthread_create.c` 等路径也来自 WSL2 的 Ubuntu 22.04。
+>
+> 本节调试所用内核由 Ubuntu 22.04 的 apt 交叉工具链编译：`riscv64-unknown-elf-gcc () 10.2.0`（包 `gcc-riscv64-unknown-elf 10.2.0-0ubuntu1`，binutils 2.35.1）。该 `bin/kernel` 中 `__alltraps = 0xffffffffc0200dd4`、`__trapret = 0xffffffffc0200e44`，`sret` 在 `__trapret+0x5a = 0xffffffffc0200e9e`。**换用其他交叉编译器时符号地址会整体偏移**：例如环境表中的 `riscv64-unknown-elf-gcc 15.1.0` 构建出的 `__alltraps = 0xffffffffc0200d10`、`__trapret = 0xffffffffc0200d80`（相差 0xc4），这是代码生成差异而非源码差异。复现时请以自己 `bin/kernel` 的 `riscv64-unknown-elf-nm` 输出和反汇编得到的 `sret` 地址为准；本节重点在于 `cause=8`、`epc 0x800104 → 0x800108`、`priv 1 → 0` 等与地址无关的语义。
 
 **（1）三个终端的分工**
 
