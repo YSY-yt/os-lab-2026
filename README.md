@@ -13,6 +13,7 @@
 - **lab3 任务分工与交付要求**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/lab3-tasks.md>
 - **lab4 任务分工与交付要求**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/lab4-tasks.md>
 - **lab5 任务分工与交付要求**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/lab5-tasks.md>
+- **lab6 任务分工与交付要求**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/lab6-tasks.md>
 - **在自备电脑上搭建实验环境**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/env-setup.md>
 - **lab1 答辩复习材料**：<https://github.com/YSY-yt/os-lab-2026/blob/main/docs/lab1-review.md>
 
@@ -53,7 +54,7 @@ labx/
 | `lab3` | 断，都可以断（中断与异常） | ✅ 已完成 |
 | `lab4` | 进程管理 | ✅ 已完成 |
 | `lab5` | 用户程序 | ✅ 已完成 |
-| `lab6` | 进程调度 | 未开始 |
+| `lab6` | 进程调度 | 🚧 进行中（分支已建、环境已适配） |
 | `lab7` | 同步互斥 | 未开始 |
 | `lab8` | 文件系统 | 未开始 |
 | `lab9` | 页面置换与内存映射 | 未开始 |
@@ -86,6 +87,6 @@ make gdb        # 连接 GDB 调试
 
 | 学号 | 姓名 | 角色 | 负责模块 |
 |------|------|------|----------|
-| 2412796 | 杨斯源 | 组长 | lab5 部分三：进程复制与退出 + 报告收口与验证 |
-| 2413628 | 黄乐仁 | 组员 | lab5 部分一：用户态系统调用 |
-| 2410868 | 孙锘梵 | 组员 | lab5 部分二：创建加载第一个用户进程 |
+| 2412796 | 杨斯源 | 组长 | lab6 部分三：schedule 重构、前序补回与收口 |
+| 2413628 | 黄乐仁 | 组员 | lab6 部分一：时钟节拍更新 + Round-Robin |
+| 2410868 | 孙锘梵 | 组员 | lab6 部分二：PCB 调度字段 + Stride |
