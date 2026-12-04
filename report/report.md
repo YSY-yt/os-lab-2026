@@ -1142,7 +1142,7 @@ int do_kill(int pid);
 
 ## 五、测试与验证
 
-**编译与运行（`make qemu`）：**
+### 5.1 编译与运行（`make qemu`）
 
 `make` 编译通过（`-Wall`，无警告）。默认运行 `exit` 程序，启动过程按顺序可以观察到：
 
@@ -1167,7 +1167,7 @@ init check memory pass.
 
 ![make qemu 运行结果](./images/lab5_qemu.png)
 
-**自动评分（`make grade`）：**
+### 5.2 自动评分（`make grade`）
 
 `tools/grade.sh` 会依次构建并运行 13 个用户程序，每个程序检查内核自检输出与测试标记：
 
@@ -1196,6 +1196,111 @@ init check memory pass.
 > 说明：本组把 `grade.sh` 原先的 GDB 断点机制改成了"轮询串口输出、连续 3 秒不增长才收尾"（原断点地址的推导方式在 riscv64 上不可用）。早期版本中 `faultread` / `faultreadkernel` / `testbss` 三个程序各要 90 秒——因为用户态的页错误被 `exception_handler` 的兜底分支反复打印形成死循环；收口阶段改为"用户态不可恢复异常直接 `do_exit`"后，13 个程序都在 5～8 秒内结束（见功能模块一的第 7 条）。
 
 ![make grade 评分结果](./images/lab5_grade.png)
+
+### 5.3 GDB 调试：用户态 `ecall` → 内核处理 → `sret` 全链路
+
+**调试：2413628-黄乐仁**
+
+自动评分只能说明“结果对了”，不能说明“路径对了”。为了确认部分一实现的系统调用链路确实经过 `ecall → __alltraps → exception_handler → syscall → __trapret → sret`，本节用双 GDB 对一次用户态 `putc` 系统调用做了全程跟踪：客户机 GDB 看 ucore 的虚拟地址与寄存器，宿主机 GDB attach 到 QEMU 进程、看 QEMU 如何解释这条 `ecall`。
+
+> 说明：本节的双 GDB 调试在 Ubuntu 22.04 的源码构建 QEMU 8.2.2（`--enable-debug`）上完成——apt 版 QEMU 已剥离符号，只能看到地址，无法按 `riscv_cpu_do_interrupt` 等函数名下断点。其余 `make qemu` / `make grade` 测试使用环境表中的 Ubuntu 24.04 + apt QEMU。
+
+**（1）三个终端的分工**
+
+| 终端 | 角色 | 启动方式 | 可见符号 |
+|---|---|---|---|
+| 终端 1 | 调试版 QEMU | `make QEMU=/root/qemu-8.2.2/build/qemu-system-riscv64 debug` | `-s -S` 在第一条指令前暂停，监听 1234 端口 |
+| 终端 2 | 宿主机 GDB | `gdb -p $(pgrep -f 'qemu-system-riscv64 -machine virt')` | QEMU 源码符号：`helper_raise_exception` / `riscv_cpu_do_interrupt` / `helper_sret` |
+| 终端 3 | 客户机 GDB | `make gdb` | ucore 内核与用户程序的 RISC-V 符号 |
+
+终端 2 attach 的是 **QEMU 进程本身**（x86_64 代码），所以能看到 `helper_*`、`riscv_cpu_do_interrupt` 等 QEMU 内部函数；终端 3 连接的是 QEMU 的 gdbstub，只能看到客户机（RISC-V）的地址空间。两者不能混用——在客户机 GDB 里设 `b helper_raise_exception` 会报 `Function "helper_raise_exception" not defined`。
+
+宿主机 GDB 之所以能按函数名下断点，是因为 QEMU 是带调试信息编译的：
+
+```bash
+./configure --target-list=riscv64-softmmu --enable-debug
+make -j$(nproc)
+# 可执行文件：/root/qemu-8.2.2/build/qemu-system-riscv64
+```
+
+**（2）断点设置**
+
+```gdb
+# 终端 3：先启动内核，再加载用户程序符号
+b kern_init
+c
+add-symbol-file obj/__user_exit.out
+b *0x800104                  # user/libs/syscall.c 中 ecall 指令的地址
+c
+
+# 终端 2：等客户机停在用户态 ecall 之前再设断点，
+# 避免启动阶段 OpenSBI 探测指令产生的 exception=2 把 QEMU 停住
+b helper_raise_exception
+condition $bpnum exception == 8 && env->priv == 0
+b riscv_raise_exception
+condition $bpnum exception == 8 && env->priv == 0
+b riscv_cpu_do_interrupt
+condition $bpnum cs->exception_index == 8 && ((RISCVCPU *)cs)->env.priv == 0
+```
+
+这里有一个 QEMU 8.2 的细节：`target/riscv/insn_trans/trans_privileged.c.inc` 中的 `trans_ecall()` 固定写的是
+
+```c
+/* always generates U-level ECALL, fixed in do_interrupt handler */
+generate_exception(ctx, RISCV_EXCP_U_ECALL);
+```
+
+也就是说，**S 态和 U 态的 `ecall` 在翻译阶段都先报成 cause 8**，真正的区分发生在 `riscv_cpu_do_interrupt()` 里：它按 `env->priv` 把 cause 改写成 9（S 态）或保持 8（U 态）。因此：
+
+- 只写 `condition exception == 8` 是不够的。内核打印字符时会通过 SBI 执行一条 S 态 `ecall`（`cons_putc` 中的 `ecall`），它同样以 `exception=8` 进入 `helper_raise_exception`，会把调试反复打断；
+- 必须加 `env->priv == 0`。`riscv_cpu_do_interrupt` 入口处局部变量 `env` 还没赋值，条件里改用 `((RISCVCPU *)cs)->env.priv` 才稳定。
+
+**（3）实测过程与观察值**
+
+1. **用户态 ecall 之前**：客户机 GDB 停在 `0x800104`，`$a0 = 0x1e`（30，`SYS_putc`），`$a1 = 0x49`（字符 `'I'`），`$sp = 0x7ffffe50`（用户栈）。这是 `exit` 程序第一次 `cprintf` 输出的第一个字符。
+
+   ![图 5-1 用户态 ecall 之前](./images/lab5_gdb_01_ecall.png)
+
+2. **QEMU 侧解释 ecall**：客户机执行 `ecall` 后，宿主机 GDB 依次命中 `helper_raise_exception`、`riscv_raise_exception`、`riscv_cpu_do_interrupt`：
+   - `helper_raise_exception`：`exception = 8`，`env->pc = 0x800104`，`env->priv = 0`；`bt` 显示调用者是 `code_gen_buffer → cpu_tb_exec`，说明这是 TCG 生成的代码在调用 helper。
+   - `riscv_raise_exception`：同样的 `exception = 8`，调用链为 `helper_raise_exception → riscv_raise_exception`。
+   - `riscv_cpu_do_interrupt`：`bt` 显示由 `cpu_handle_exception` 进入。执行完该函数后：`sepc = 0x800104`、`scause = 0x8`、`env->pc = 0xffffffffc0200db4`、`priv = 1`、`SPP = 0`（陷入前是 U 态）、`SPIE = 1`、`SIE = 0`。`0xffffffffc0200db4` 正是 `obj/kernel.sym` 里的 `__alltraps`，与 `stvec` 一致。
+
+   ![图 5-2 宿主机 GDB 命中 helper_raise_exception](./images/lab5_gdb_02_helper.png)
+
+   ![图 5-3 宿主机 GDB 观察 riscv_cpu_do_interrupt 后的 CSR 状态](./images/lab5_gdb_03_interrupt.png)
+
+3. **内核侧处理**：客户机 GDB 在 `exception_handler()` 停下，`tf->cause = 0x8`、`tf->epc = 0x800104`、`tf->gpr.a0 = 0x1e`、`tf->gpr.a1 = 0x49`；继续到 `syscall()` 时，`current->tf->epc` 已经是 `0x800108`，直接验证了 `CAUSE_USER_ECALL` 分支里的 `tf->epc += 4`。`syscalls[30]` 指向 `sys_putc`；`finish` 返回后 `current->tf->gpr.a0 = 0x0`，说明 `sys_putc` 的返回值已写回用户寄存器。
+
+   ![图 5-4 客户机 GDB 停在 exception_handler](./images/lab5_gdb_04_exception_handler.png)
+
+   ![图 5-5 客户机 GDB 观察 syscall 分发与返回值](./images/lab5_gdb_05_syscall.png)
+
+4. **sret 返回用户态**：客户机在 `__trapret` 的 `sret`（`0xffffffffc0200e7e`）停下，此时 `sepc = 0x800108`；宿主机 GDB 在 `helper_sret` 入口看到 `env->pc` 为 sret 地址、`env->sepc = 0x800108`、`env->priv = 1`。执行到 `helper_sret` 的 `return retpc`（`op_helper.c:316`）后，`env->priv` 变为 `0`，`sepc` 保持 `0x800108`。客户机继续运行后停在 `0x800108`，`$sp = 0x7ffffe50`，即回到用户态、回到 `ecall` 的下一条指令。
+
+   ![图 5-6 宿主机 GDB 观察 helper_sret](./images/lab5_gdb_06_sret.png)
+
+   ![图 5-7 sret 之后客户机回到用户态 0x800108](./images/lab5_gdb_07_back_user.png)
+
+**（4）调试过程中遇到的三个问题**
+
+1. **宿主机 GDB 与客户机 GDB 混淆**：最初在 `make gdb` 的窗口里设 `b helper_raise_exception`，报符号不存在。`make gdb` 连接的是 1234 端口的 gdbstub，看到的是客户机 RISC-V 代码；QEMU 的 helper 只能由 `gdb -p <QEMU_PID>` attach 宿主机进程来调试。
+2. **`exception == 8` 断点被 S 态 SBI 调用误触发**：内核 `cputchar → cons_putc` 里有 `a7=1` 的 SBI `ecall`，QEMU 8.2 在 helper 层同样报 cause 8。加上 `env->priv == 0` 后，断点只在真正的用户态系统调用上命中。
+3. **跨特权级 `si` 与 `finish` 的行为与直觉不同**：在 QEMU 8.2 的 gdbstub 下，对 `ecall` / `sret` 直接 `si` 不一定会停在异常向量或下一条用户指令，可能一直跑到下一个断点；对 `helper_sret` 用 `finish` 也可能因 JIT 返回地址而落到 `cpu_exec_setjmp`。最终改用“显式断点定位每个阶段”的方式：内核侧用 `exception_handler`、`syscall`、`0x800108`，QEMU 侧用 helper/中断入口断点，`helper_sret` 内部用 `until 316` 走到 `return retpc` 再读 `env->priv`。
+
+**（5）结论**
+
+这次调试把部分一的每条设计都落到了可观测的值上：
+
+| 观察点 | 实测值 | 对应实现 |
+|---|---|---|
+| 用户态系统调用号/参数 | `a0=30`、`a1=0x49` | `user/libs/syscall.c` 的封装约定 |
+| 异常号 | `scause=0x8`、`tf->cause=0x8` | `CAUSE_USER_ECALL` 分支 |
+| 返回地址前移 | `epc: 0x800104 → 0x800108` | `exception_handler` 中 `tf->epc += 4` |
+| 分发表 | `syscalls[30] = sys_putc` | `syscall()` 的边界检查与分发 |
+| 返回值写回 | `tf->gpr.a0 = 0` | `tf->gpr.a0 = syscalls[num](arg)` |
+| 陷入时的特权级 | `priv=1`、`SPP=0`、`SIE=0`、`SPIE=1` | 硬件/`riscv_cpu_do_interrupt` 的现场保存 |
+| 返回用户态 | `sepc=0x800108`、`priv: 1→0`、用户 `sp=0x7ffffe50` | `RESTORE_ALL` 的 `SPP=0` 分支 + `sret` |
 
 ---
 
