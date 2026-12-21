@@ -111,7 +111,23 @@
 
 **任务一：更新 `alloc_proc()` 的调度字段**（`kern/process/proc.c`）
 
-> **待填写（负责人：孙锘梵）**
+本任务分两步：先补回 lab5 的进程管理代码，再完成 lab6 对 `alloc_proc()` 的更新。
+
+1. **补回 `proc.c`**（整文件）：lab6 的骨架只保留了 `set_proc_name` / `get_proc_name` / `set_links` / `remove_links` / `get_pid` / `hash_proc` / `unhash_proc` / `find_proc` / `setup_kstack` / `put_kstack` / `setup_pgdir` / `put_pgdir` 等辅助函数、`KERNEL_EXECVE*` 宏与 `lab6_set_priority()`。从 lab5 分支搬回 `alloc_proc`、`proc_init`、`proc_run`、`cpu_idle`、`kernel_thread`、`copy_mm`、`copy_thread`、`do_fork`、`do_exit`、`do_yield`、`do_kill`、`do_wait`、`do_execve`、`load_icode`、`kernel_execve`、`user_main`、`init_main`，保留原有的 `//labN` 注释与 `#ifdef TEST` 分支。
+2. **`alloc_proc()` 的 lab6 更新**：在 lab5 原有字段初始化之后追加：
+
+```c
+proc->rq = NULL;
+list_init(&proc->run_link);
+proc->time_slice = 0;
+skew_heap_init(&proc->lab6_run_pool);
+proc->lab6_stride = 0;
+proc->lab6_priority = 1;
+```
+
+设计理由：`memset` 清零后仍需显式初始化链表/斜堆节点——`list_init(&run_link)` 让节点成为自环的空链表节点（RR 调度类用 `run_link`），`skew_heap_init()` 把斜堆三指针置空（Stride 调度类用 `lab6_run_pool`）；`lab6_priority=1` 是默认优先级（`lab6_set_priority(0)` 也按 1 处理，避免除零），`lab6_stride=0` 让新进程的初始 stride 相同，`time_slice=0` 表示尚未分配时间片（入队时由调度类补成 `max_time_slice`），`rq=NULL` 表示不在任何就绪队列。这里只初始化，不调用入队/唤醒；进程何时入队由 `kernel_thread`/`do_fork` 之后的调度路径负责。
+
+**验收：** 由 `make grade` 的 RR/Stride 调度器自测与 `priority` 程序间接验证（需部分一、部分三代码就绪）。
 
 **任务二：更新 `interrupt_handler()` 的时钟节拍**（`kern/trap/trap.c`）
 
@@ -179,7 +195,20 @@ static struct proc_struct *stride_pick_next(struct run_queue *rq);
 static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 ```
 
-**功能说明：** > **待填写（负责人：孙锘梵）**
+**功能说明：**
+
+在 `kern/schedule/default_sched_stride.c` 中实现基于斜堆的 Stride 调度器。每个进程有两个调度相关量：`lab6_stride`（已累积的步数）与 `lab6_priority`（优先级，越大分到的 CPU 时间越多）。每被调度一次，进程的 `lab6_stride += pass`，其中 `pass = BIG_STRIDE / priority`（`priority==0` 时按 1 处理，`BIG_STRIDE = 0x7FFFFFFF`）。`pick_next` 每次取斜堆顶（stride 最小的进程）并立即更新它的 stride，因此优先级高（pass 小）的进程更频繁地被选中，长期获得的 CPU 时间与优先级成正比。
+
+六个函数：
+
+- `proc_stride_comp_f`：把两个 `skew_heap_entry_t*` 用 `le2proc()` 还原成 PCB，按 `(int32_t)(p->lab6_stride - q->lab6_stride)` 的符号返回 -1/0/1（`BIG_STRIDE` 保证任意两 stride 之差不超过 2^31-1，带符号差值可正确处理无符号回绕）。
+- `stride_init`：`list_init(&rq->run_list)`、`rq->lab6_run_pool = NULL`、`rq->proc_num = 0`、`rq->max_time_slice = MAX_TIME_SLICE`。
+- `stride_enqueue`：时间片 <=0 时补成 `rq->max_time_slice`；`proc->rq = rq`；`skew_heap_insert` 入堆；`rq->proc_num++`。
+- `stride_dequeue`：`skew_heap_remove` 出堆；`proc->rq = NULL`；`rq->proc_num--`。
+- `stride_pick_next`：堆空返回 `NULL`，否则取堆顶进程、更新其 stride 并返回（**不出队**，出队由 `schedule()` 负责）。
+- `stride_proc_tick`：`time_slice > 0` 时递减，减到 0 置 `need_resched = 1`。
+
+最后定义 `struct sched_class stride_sched_class`（`name = "stride_scheduler"`）把六个函数接进框架；`sched_init()` 中的切换由部分三负责。
 
 **注意事项（指导书原文要点）：**
 
@@ -194,9 +223,39 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 - `[Test Stride Scheduler] PASS`
 - `priority` 程序的输出中，各子进程的 `acc` 大致与优先级成正比
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第二节「提示词 1」，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：孙锘梵）**
+见 `report/prompt.md` 第二节「提示词 1」，定稿原文如下：
+
+````markdown
+[PROMPT]
+在 `kern/schedule/default_sched_stride.c` 中 `//lab6 function3 2410868` 的位置，按 lab6 的调度器框架实现 Stride 调度模块：斜堆比较函数 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next`、`stride_proc_tick` 六个函数，并定义 `struct sched_class stride_sched_class`（`name = "stride_scheduler"`）。`pick_next` 只选择并更新 stride，不出队；出队由框架 `schedule()` 负责。不要修改 `sched_init()`（切换由部分三做）。
+
+[RELY]
+- `kern/schedule/sched.h`：`struct sched_class`（`name/init/enqueue/dequeue/pick_next/proc_tick`）、`struct run_queue`（`run_list/proc_num/max_time_slice/lab6_run_pool`）、`MAX_TIME_SLICE`；
+- `kern/process/proc.h`：`struct proc_struct` 的 `lab6_run_pool`、`lab6_stride`、`lab6_priority`、`time_slice`、`need_resched`、`rq`，`le2proc(le, member)`；
+- `libs/skew_heap.h`：`skew_heap_entry_t`、`skew_heap_init/insert/remove(a, b, comp)`，比较函数原型 `int (*)(void *, void *)`，返回 -1 表示 a 优先；
+- `libs/list.h` 的 `list_init`；lab4 的 FIFO/RR 调度器写法。
+
+[GUARANTEE]
+六个函数 + `struct sched_class stride_sched_class` 的定义（与 `default_sched.h` 的 `extern` 声明一致）。
+
+[SPECIFICATION]
+1. `proc_stride_comp_f(a,b)`：把 a、b 当 `&proc->lab6_run_pool` 用 `le2proc` 还原成 PCB；用 `int32_t c = (int32_t)(p->lab6_stride - q->lab6_stride)` 判断，c>0 返回 1，c==0 返回 0，否则返回 -1（处理 32 位无符号回绕）；
+2. `stride_init(rq)`：`list_init(&rq->run_list)`、`rq->lab6_run_pool=NULL`、`rq->proc_num=0`、`rq->max_time_slice=MAX_TIME_SLICE`；
+3. `stride_enqueue(rq, proc)`：若 `proc->time_slice<=0` 则置为 `rq->max_time_slice`；设 `proc->rq=rq`；`rq->lab6_run_pool=skew_heap_insert(rq->lab6_run_pool, &proc->lab6_run_pool, proc_stride_comp_f)`；`rq->proc_num++`；不要对 `proc->run_link` 做断言或 `list_init`，它由 `skew_heap_insert` 内的 `skew_heap_init` 重置；
+4. `stride_dequeue(rq, proc)`：`rq->lab6_run_pool=skew_heap_remove(...)`；`proc->rq=NULL`；`rq->proc_num--`；
+5. `stride_pick_next(rq)`：堆空返回 NULL；否则 `le2proc(rq->lab6_run_pool, lab6_run_pool)` 取堆顶，令 `priority = lab6_priority ? lab6_priority : 1`，`lab6_stride += BIG_STRIDE / priority`，返回该进程；
+6. `stride_proc_tick(rq, proc)`：`time_slice>0` 时减一，减到 0 时置 `need_resched=1`；
+7. `#define BIG_STRIDE 0x7FFFFFFF`；`stride_sched_class` 填好 name 与六个函数指针；不改 `sched_init()`。
+````
+
+**实现迭代过程：**
+
+1. **第一轮**：按指导书的"基本思路"让 AI 生成六个函数。`proc_stride_comp_f` 直接按无符号比较 stride，`pick_next` 直接把 `lab6_priority` 当除数。
+2. **第二轮**：指出 stride 会回绕后，把比较改成 `(int32_t)(p->lab6_stride - q->lab6_stride)` 的符号判断（依据：任意两进程 stride 差不超过 `BIG_STRIDE = 0x7FFFFFFF`）；并在 `pick_next` 计算 pass 前把 0 优先级按 1 处理。
+3. **第三轮**：对照 `tools/test_lab6.c` 的自测断言检查边界：自测的 mock 进程只 `memset` + `skew_heap_init`，没有 `list_init(&run_link)`，因此删掉了 `enqueue` 里的 `assert(list_empty(&run_link))`；同时确认 `pick_next` 只选不出队、`dequeue` 自己维护 `proc_num`、堆空返回 `NULL`、`stride_init` 设置 `max_time_slice`。
+4. **集成**：整树构建与 `make grade` 由组长在部分一、部分三代码就位后进行，结果见第五节。
 
 ---
 
