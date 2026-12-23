@@ -95,12 +95,101 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2413628 update interrupt_handler
+/* interrupt_handler - 处理中断类 Trap
+ * scause 的最高位为 1 表示这是一个中断，真正的中断号位于低位；
+ * 这里先剥离标志位，得到一个可以直接用于 switch 的中断号。 */
+void interrupt_handler(struct trapframe *tf)
+{
+    uintptr_t cause = tf->cause & ~(1UL << 63);
+
+    switch (cause)
+    {
+    case IRQ_S_TIMER:
+        /* sbi_set_timer() 安排的是一次性时钟事件：本次中断处理完就作废，
+         * 所以必须先重新设置下一次，否则时钟中断只会到来一次。 */
+        clock_set_next_event();
+        ticks++;
+        /* lab6：把时钟节拍交给当前进程所属的调度类。
+         * RR/Stride 的 proc_tick 递减 time_slice，减到 0 置 need_resched；
+         * current 为 idleproc 时由 sched_class_proc_tick 直接置 need_resched。
+         * 不在中断里直接改时间片，保持策略与框架解耦。
+         *
+         * 注意：这里不再调用 print_ticks()。DEBUG_GRADE 下 print_ticks()
+         * 会在第 TICK_NUM(100) 个节拍 panic("EOT")，也就是 1 秒后强行结束
+         * 内核；而 priority 程序要运行 MAX_TIME=2000ms（约 200 个节拍），
+         * 会在此之前被误杀，导致 grade 的 priority 检查失败。 */
+        if (current != NULL)
+        {
+            sched_class_proc_tick(current);
+        }
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    default:
+        /* 未知中断：先输出原因便于检索，再打印完整 Trap frame 兜底。
+         * 这里不能 panic()，未识别中断属于可恢复情形。 */
+        cprintf("Unknown interrupt: cause %d\n", (int)cause);
+        print_trapframe(tf);
+        break;
+    }
+}
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
-//lab5 请补充你在lab5中的代码
+//lab5 function1 2413628 update exception_handler
+/* exception_handler - 处理异常类 Trap
+ * 异常是同步事件，cause 为较小的正值，不需要剥离标志位。
+ * 关键在于修正 tf->epc：sret 会把 sepc 装回 pc，若不前进，
+ * 返回后会再次执行同一条异常指令，形成异常循环。 */
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    {
+        cprintf("Illegal instruction at 0x%016lx\n", tf->epc);
+        /* 按 RISC-V 指令编码判断长度：最低两位为 0b11 表示 32 位指令，
+         * 否则为 16 位压缩指令。不能一律按 +4 处理。 */
+        uint16_t insn = *(uint16_t *)tf->epc;
+        tf->epc += ((insn & 0x3) == 0x3) ? 4 : 2;
+        break;
+    }
+    case CAUSE_BREAKPOINT:
+    {
+        cprintf("Breakpoint at 0x%016lx\n", tf->epc);
+        /* ebreak 在开启 C 扩展时会被汇编成 16 位的 c.ebreak，
+         * 因此必须按实际指令长度推进 epc，不能一律 +4；
+         * 否则会落到 4 字节指令的中间，执行出垃圾指令。 */
+        uint16_t insn = *(uint16_t *)tf->epc;
+        tf->epc += ((insn & 0x3) == 0x3) ? 4 : 2;
+        break;
+    }
+    case CAUSE_USER_ECALL:
+        /* 用户态 ecall 是 4 字节指令，必须把 epc 前移，
+         * 否则 sret 返回用户态后会重复执行同一条 ecall。 */
+        tf->epc += 4;
+        syscall();
+        break;
+    default:
+        /* 其他异常本实验不要求具体恢复，打印 Trap frame 后直接返回 */
+        cprintf("Unknown exception: cause %d\n", (int)tf->cause);
+        print_trapframe(tf);
+        /* 关键：用户态发生不可恢复的异常（如 load/store page fault）时，
+         * 不能原地返回——epc 没前进，sret 会再执行同一条出错指令，
+         * 形成无限异常循环（曾经每秒刷出几百 KB 的 trapframe）。
+         * 正确做法是结束当前进程，让它经由 do_wait 被父进程回收。 */
+        if (!trap_in_kernel(tf)) {
+            do_exit(-E_PANIC);
+        }
+        break;
+    }
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)

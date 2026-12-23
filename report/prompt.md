@@ -29,12 +29,29 @@
 
 ````markdown
 [PROMPT]
+在 `kern/trap/trap.c` 的 `//lab6 function1-2 2413628 update interrupt_handler` 位置，对照 lab5 补回 `interrupt_handler()` 和 `exception_handler()`（以及 `trapentry.S`、`syscall.c` 中标有 lab3/lab5 的空缺），并完成 Lab 6 的更新：`IRQ_S_TIMER` 分支在调用 `clock_set_next_event()` 续期、`ticks++` 计数之后，若 `current != NULL` 则调用 `sched_class_proc_tick(current)` 把时钟节拍交给当前调度类。保留其它中断分支与 `trap()`/`trap_dispatch()` 不变；不要在中断处理里直接递减 `time_slice`、直接写 `current->need_resched = 1` 或写死某一种调度算法；节拍分支不要再调用 `print_ticks()`。
 
 [RELY]
+- `kern/schedule/sched.h`：`sched_class_proc_tick(struct proc_struct *proc)` —— 非 `idleproc` 时转调 `sched_class->proc_tick(rq, proc)`，对 `idleproc` 直接置 `need_resched = 1`；
+- `kern/trap/trap.c` 已有：`clock_set_next_event()`、`ticks`（`kern/driver/clock.h`）、`current`（`kern/process/proc.h`）、`print_trapframe()`、`print_ticks()`、`trap_in_kernel()`；
+- `libs/riscv.h`：`IRQ_S_TIMER = 5`、`IRQ_S_SOFT`、`IRQ_S_EXT`、`CAUSE_ILLEGAL_INSTRUCTION`、`CAUSE_BREAKPOINT`、`CAUSE_USER_ECALL`；
+- lab5 分支 `code/kern/trap/trap.c` 的 `interrupt_handler()` / `exception_handler()` 实现；`kern/trap/trapentry.S`、`kern/syscall/syscall.c` 同理对照 lab5 补回。
 
 [GUARANTEE]
+只更新 `interrupt_handler()` 的 `IRQ_S_TIMER` 分支；`exception_handler()`、`trapentry.S` 的 `RESTORE_ALL`/`__alltraps`、`syscall.c` 的九个 `sys_*` 与 `syscall()` 按 lab5 原样补回（保留 lab6 已提供的 `sys_gettime` / `sys_lab6_set_priority`）。不修改 `trap()`、`trap_dispatch()`，不新增全局状态。
 
 [SPECIFICATION]
+1. Pre-Condition：中断类 trap 由 `trap_dispatch()` 转发到 `interrupt_handler(tf)`，`tf->cause` 最高位为 1；
+2. 入口剥离中断标志：`uintptr_t cause = tf->cause & ~(1UL << 63);`；
+3. `case IRQ_S_TIMER`：
+   - 先调用 `clock_set_next_event()` 重新设置下一次时钟事件（SBI 定时器是一次性的，不续期就不会再收到中断）；
+   - `ticks++`；
+   - `if (current != NULL) { sched_class_proc_tick(current); }`，由调度类决定扣减时间片与置 `need_resched`；
+   - 不在此分支调用 `print_ticks()`：`DEBUG_GRADE` 下它会在第 `TICK_NUM`（100）个节拍 panic，约 1 秒后结束内核，而 `priority` 程序需要 `MAX_TIME = 2000ms`（约 200 个节拍）；
+4. `case IRQ_S_SOFT` / `case IRQ_S_EXT`：保持 lab3 的 `cprintf` 提示；
+5. `default`：打印 `Unknown interrupt: cause ...` 与 `print_trapframe(tf)`，不 `panic()`；
+6. Post-Condition：下一次时钟事件已安排、`ticks` 已递增、当前进程时间片由调度类更新；时间片到 0 时 `proc_tick` 置 `need_resched = 1`，中断返回用户态前由 `trap()` 调用 `schedule()`；
+7. 保留 `//lab6 function1-2 2413628 update interrupt_handler` 注释（`YOUR CODE` 已替换为学号）。
 ````
 
 ### 提示词 1：实现 Round-Robin 调度模块
@@ -43,17 +60,35 @@
 
 ````markdown
 [PROMPT]
+在 `kern/schedule/default_sched.c` 的 `//lab6 function2 2413628` 位置，按 lab6 调度器框架实现 Round-Robin（时间片轮转）调度模块：`RR_init`、`RR_enqueue`、`RR_dequeue`、`RR_pick_next`、`RR_proc_tick` 五个静态函数，并定义 `struct sched_class default_sched_class`（`name = "RR_scheduler"`）。`pick_next` 只选择队首、不出队，出队由框架 `schedule()` 负责。不要修改 `sched_init()` 和其它文件。
 
 [RELY]
+- `kern/schedule/sched.h`：`struct sched_class`（`name/init/enqueue/dequeue/pick_next/proc_tick`）、`struct run_queue`（`run_list/proc_num/max_time_slice/lab6_run_pool`）、`MAX_TIME_SLICE`（5）；
+- `kern/process/proc.h`：`struct proc_struct` 的 `rq`、`run_link`、`time_slice`、`need_resched`，以及 `le2proc(le, run_link)`；
+- `libs/list.h`：`list_init`、`list_add_before`、`list_del_init`、`list_next`、`list_empty`；`kern/debug/assert.h` 的 `assert`；`default_sched.h` 的 `extern struct sched_class default_sched_class`。
 
 [GUARANTEE]
+五个静态函数 + `struct sched_class default_sched_class` 的定义（与 `default_sched.h` 的 `extern` 声明一致），全部写在 `default_sched.c` 内；不新增全局状态，不改其它文件。
 
 [SPECIFICATION]
+1. `RR_init(rq)`：`list_init(&rq->run_list);`、`rq->proc_num = 0;`、`rq->max_time_slice = MAX_TIME_SLICE;`（框架自测直接断言 `max_time_slice`，必须在这里设置）；
+2. `RR_enqueue(rq, proc)`：`assert(list_empty(&proc->run_link));` 防止重复入队；若 `proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice` 则重置为 `rq->max_time_slice`；`proc->rq = rq;`；`list_add_before(&rq->run_list, &proc->run_link);` 插到队尾（FIFO）；`rq->proc_num++;`；
+3. `RR_dequeue(rq, proc)`：`assert(!list_empty(&proc->run_link) && proc->rq == rq);`；`list_del_init(&proc->run_link);`；`proc->rq = NULL;`；`rq->proc_num--;`；
+4. `RR_pick_next(rq)`：`list_entry_t *le = list_next(&rq->run_list);` 若 `le == &rq->run_list` 返回 `NULL`；否则返回 `le2proc(le, run_link)`；只查看队首，不出队、不改时间片；
+5. `RR_proc_tick(rq, proc)`：`proc->time_slice > 0` 时减一；若 `proc->time_slice == 0` 置 `proc->need_resched = 1`；
+6. `default_sched_class`：`.name = "RR_scheduler"`，五个函数指针分别指向上述函数；
+7. Pre-Condition：`rq` 由 `sched_init()` 或框架自测初始化；Post-Condition：任何时刻 `run_link`、`proc->rq`、`proc_num` 三者一致；空队列时 `pick_next` 返回 `NULL`。
 ````
 
 **生成的代码出了什么问题、怎么解决的：**
 
-> **待填写（负责人：黄乐仁）**
+> 提示词 0：
+> - 第一版让 AI 照着 lab5 的 `interrupt_handler()` 搬回、只把 `current->need_resched = 1` 换成 `sched_class_proc_tick(current)`，保留了 `if (ticks % TICK_NUM == 0) print_ticks();`。编译与 RR/Stride 自测都能通过，但 `make grade` 的 `priority` 阶段失败：内核在输出 `100 ticks` 后触发 `panic("EOT: kernel seems ok.")`，缺少 `all user-mode processes have quit.` 与 `init check memory pass.`。原因是 `DEBUG_GRADE` 下 `print_ticks()` 会在第 100 个节拍（10ms × 100 = 1s）主动 panic 结束内核，而 `priority` 的 `MAX_TIME = 2000ms`（约 200 个节拍），永远等不到子进程结束。
+> - 解决：在提示词里明确 lab6 的时钟分支只做"续期 → `ticks++` → `sched_class_proc_tick(current)`"，不调用 `print_ticks()`（函数定义保留、不改 lab3 其它分支）；同时强调不要在中断里直接改 `time_slice` / `need_resched`，交给调度类处理。修改后 `make grade` 的 priority 段通过（总分 60/60）。
+>
+> 提示词 1：
+> - 初版提示词生成的 RR 模块一次通过 `[Test RR Scheduler]` 自测；对照 `tools/test_lab6.c` 的断言逐条检查时，重点把几处容易出错的约定写死在提示词的 `[SPECIFICATION]` 里：`RR_init` 必须设 `max_time_slice = MAX_TIME_SLICE`（自测第一段就断言）、`pick_next` 只选不出队（否则 `schedule()` 会重复出队）、`enqueue` 用 `list_add_before(&rq->run_list, ...)` 插到队尾（用 `list_add` 会变成 LIFO、失去轮转）、`dequeue` 用 `list_del_init` 并清空 `proc->rq` 且 `proc_num--`、`enqueue` 对 `time_slice <= 0` 补满时间片并用 `assert(list_empty(&run_link))` 拒绝重复入队。
+> - 在完整流程中（`schedule()` 负责 enqueue 当前 → `pick_next` → `dequeue` 下一个 → `proc_run`）验证了：时间片耗尽时 `need_resched` 被置位，`trap()` 返回用户态前切走，进程重新入队到队尾。
 
 ---
 
@@ -187,3 +222,5 @@ void schedule(void);
 |------|--------|-----------|-------------------|
 | 2 | 部分三 提示词 0（`schedule()` 重写） | 沿用 lab5 的 `schedule()` 直接遍历 `proc_list`，调度类接口完全没被调用；`sched_init()` 忘记切到 `stride_sched_class`，`priority` 仍是 RR 输出 | 在 `[GUARANTEE]` / `[SPECIFICATION]` 中写明必须调用 `sched_class_enqueue/pick_next/dequeue`、`pick_next` 不出队、`next == NULL` 退回 `idleproc`、`next != current` 才切换，并把 `sched_init()` 的切换列为单独要求与验收点 |
 | 1 | 部分二 提示词 0/1 初版 | `pick_next` 按无符号直接比较 stride、缺 `priority==0` 保护；`enqueue` 断言 `run_link` 为空导致框架 mock 失败；`pick_next` 内出队与 `schedule()` 重复 | 在提示词里写入硬性要求："溢出用带符号差值比较 / 0 优先级按 1 / `pick_next` 不出队 / `enqueue` 不依赖 `list_init(run_link)` / `stride_init` 设置 `max_time_slice`" |
+| 2 | 部分一 提示词 0 初版 | 照搬 lab5 的 `interrupt_handler()`，保留 `print_ticks()`，`make grade` 时内核在第 100 个节拍（1s）panic("EOT")，而 `priority` 需要约 200 个节拍，导致输出缺失、priority 段失败 | 在提示词中明确 lab6 节拍分支只做"续期 + `ticks++` + `sched_class_proc_tick(current)`"，不调用 `print_ticks()`；不直接写 `time_slice`/`need_resched` |
+| 3 | 部分一 提示词 1 初版 | RR 模块的框架边界容易写错：`pick_next` 顺手出队、`RR_init` 漏设 `max_time_slice`、入队插头部变 LIFO、`dequeue` 不清 `proc->rq`/不改 `proc_num` | 在提示词 SPECIFICATION 中写死：`init` 设置 `max_time_slice`、`enqueue` 用 `list_add_before` 插队尾并补时间片、`pick_next` 只选不出队、`dequeue` 用 `list_del_init` 后置 `rq=NULL` 且 `proc_num--` |

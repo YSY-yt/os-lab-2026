@@ -172,7 +172,28 @@ proc->lab6_priority = 1;
 
 **任务二：更新 `interrupt_handler()` 的时钟节拍**（`kern/trap/trap.c`）
 
-> **待填写（负责人：黄乐仁）**
+**负责人：** 2413628-黄乐仁
+
+先对照 lab5 补回 `exception_handler()`，并补回 `trapentry.S`（`RESTORE_ALL` 的 sscratch 维护与 `__alltraps` 的 `mv a0, sp; jal trap`）、`syscall.c`（九个 `sys_*` 与 `syscall()`，保留 lab6 已给的 `sys_gettime` / `sys_lab6_set_priority`）。`interrupt_handler()` 的时钟分支更新为：
+
+```c
+case IRQ_S_TIMER:
+    clock_set_next_event();
+    ticks++;
+    if (current != NULL) {
+        sched_class_proc_tick(current);
+    }
+    break;
+```
+
+设计理由：
+
+- `clock_set_next_event()` 必须最先调用：SBI 定时器安排的是一次性时钟事件，不续期就不会有下一次时钟中断；
+- `ticks++` 维持全局时钟计数，`sys_gettime` 以 `ticks * 10`（ms）向用户态提供时间；
+- 用 `sched_class_proc_tick(current)` 取代 lab5 的 `current->need_resched = 1`：框架把节拍分发给当前调度类的 `proc_tick`——RR/Stride 各自递减 `time_slice`，减到 0 才置 `need_resched`；`current` 是 `idleproc` 时由 `sched_class_proc_tick` 直接置 `need_resched`。中断处理不直接改 `time_slice`，也不写死算法，保持"框架分发、策略决定节拍语义"的解耦；
+- 不调用 `print_ticks()`：`DEBUG_GRADE` 下它会在第 `TICK_NUM`（100）个节拍 `panic("EOT: kernel seems ok.")`，约 1 s 就结束内核；而 `priority` 程序需要 `MAX_TIME = 2000ms`（约 200 个节拍），保留该调用会提前误杀测试（实测会缺 `all user-mode processes have quit.` 与 `init check memory pass.`）。`print_ticks()` 的函数定义保留，`IRQ_S_SOFT`、`IRQ_S_EXT`、default 分支与 lab3 的处理保持一致。
+
+**验收：** `make grade` 的 RR 自测与 `priority` 程序（整树结果见第五节）。
 
 **任务三：理解题**（报告分析，6 小问）
 
@@ -304,7 +325,30 @@ static struct proc_struct *RR_pick_next(struct run_queue *rq);
 static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 ```
 
-**功能说明：** > **待填写（负责人：黄乐仁）**
+**功能说明：**
+
+在 `kern/schedule/default_sched.c` 中实现基于链表的 Round-Robin 调度器，五个接口与 `default_sched_class` 如下：
+
+- `RR_init(rq)`：`list_init(&rq->run_list)` 初始化就绪链表的哨兵头，`rq->proc_num = 0`，并设置 `rq->max_time_slice = MAX_TIME_SLICE`（框架自测直接断言该字段）；
+- `RR_enqueue(rq, proc)`：先 `assert(list_empty(&proc->run_link))` 防止同一 PCB 重复入队；若 `proc->time_slice <= 0` 或超过 `rq->max_time_slice`（新进程或上一轮已耗尽）则补满为 `rq->max_time_slice`；记录 `proc->rq = rq`，`list_add_before(&rq->run_list, &proc->run_link)` 插在哨兵头之前即**队尾**（FIFO），最后 `rq->proc_num++`；
+- `RR_dequeue(rq, proc)`：`assert(!list_empty(&proc->run_link) && proc->rq == rq)` 校验状态一致，`list_del_init(&proc->run_link)` 摘下节点并恢复自环，`proc->rq = NULL`，`rq->proc_num--`；
+- `RR_pick_next(rq)`：取 `list_next(&rq->run_list)`，若回到哨兵头说明队列为空返回 `NULL`，否则 `le2proc(le, run_link)` 返回队首 PCB；**只选不出队**，出队由 `schedule()` 在选中后调用 `sched_class_dequeue(next)`；
+- `RR_proc_tick(rq, proc)`：`proc->time_slice > 0` 时减一，减到 0 置 `proc->need_resched = 1`，由 `trap()` 返回用户态前触发 `schedule()`；
+- `default_sched_class`：`name = "RR_scheduler"`，把五个函数指针接入统一调度框架。
+
+关键链表操作与边界情况：哨兵头 `rq->run_list` 让空队列和非空队列的判断统一为 `le == &rq->run_list`；`list_del_init` 留下的自环让 `assert(list_empty(&proc->run_link))` 能识别重复入队；`proc->rq`、`run_link`、`proc_num` 在每次 enqueue/dequeue 后保持同步；空队列时 `pick_next` 返回 `NULL`，由 `schedule()` 退回 `idleproc`。
+
+**与 lab5 同名函数的对比：`schedule()`**（`kern/schedule/sched.c`）
+
+`schedule()` 在 lab5 与 lab6 中都负责选择下一个进程并切换，但实现完全不同。lab5 的 `schedule()` 在关中断临界区内直接遍历全局 `proc_list`，找下一个 `PROC_RUNNABLE` 的线程（当前不是 `idleproc` 时从自己的下一个开始轮转），是写死在函数里的 FIFO/轮转；lab6 的 `schedule()` 只调用当前调度类的接口：清 `need_resched` → 当前若仍 `PROC_RUNNABLE` 则 `sched_class_enqueue(current)` → `next = sched_class_pick_next()` → `next != NULL` 则 `sched_class_dequeue(next)` → 为空退回 `idleproc` → `next != current` 则 `proc_run(next)`。
+
+之所以必须做这一改动：如果保留 lab5 的 `schedule()`，它根本不会调用 `enqueue`/`dequeue`/`pick_next`，RR 与 Stride 的就绪队列形同虚设，`time_slice`、`lab6_stride`、`lab6_priority` 全部失效，调度退化为 FIFO；同理 `wakeup_proc()` 在 lab6 中也要在进程变为 `PROC_RUNNABLE` 且不是 `current` 时调用 `sched_class_enqueue(proc)`，否则被唤醒的进程进不了新就绪队列。`sched_init()` 则从固定使用 FIFO 变为“选定并初始化 `sched_class`”，最后把指针切到 `stride_sched_class`（由部分三完成）。
+
+**调度现象与 RR 的优缺点：**
+
+在 QEMU 中：`sched_init()` 打印 `sched class: RR_scheduler`，`[Test RR Scheduler] PASS`；运行 `priority` 时 5 个子进程按时间片轮流被选中，每个子进程的 `acc` 相近（不随优先级 1~5 变化），说明 RR 只保证均等机会而非按比例分配。RR 的优点是实现简单、公平、无饥饿，适合分时系统；缺点是忽略优先级（高优先级得不到更多 CPU）、时间片过小会引起频繁上下文切换和开销、时间片过大则交互响应变差（本实验默认 `MAX_TIME_SLICE = 5` 个节拍）。
+
+**拓展思考：** 若要让 AI 生成支持优先级的 RR，提示词需要求按优先级组织多级队列或按权重计算时间片（例如 `time_slice` 按 `lab6_priority` 缩放、入队按优先级排序、`priority == 0` 按 1 兜底，并说明低优先级饥饿的缓解）；当前实现不支持多核：`sched.c` 只有全局单份 `__rq`/`current`/`idleproc`，没有 per-CPU 运行队列、CPU 亲和性、跨核唤醒与负载均衡，若要多核，提示词还需增加“每核独立 `run_queue`、per-CPU 变量、负载均衡、运行队列自旋锁”等要求。
 
 **注意事项（指导书原文要点）：**
 
@@ -319,9 +363,37 @@ static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 - `[Test RR Scheduler] PASS`
 - `priority` 程序能在 RR 下运行（不要求优先级比例）
 
-**最终提示词：** > **待填写：见 `report/prompt.md` 第一节「提示词 1」，并在此粘贴定稿原文。**
+**最终提示词：**
 
-**实现迭代过程：** > **待填写（负责人：黄乐仁）**
+见 `report/prompt.md` 第一节「提示词 1」，定稿原文如下：
+
+````markdown
+[PROMPT]
+在 `kern/schedule/default_sched.c` 的 `//lab6 function2 2413628` 位置，按 lab6 调度器框架实现 Round-Robin（时间片轮转）调度模块：`RR_init`、`RR_enqueue`、`RR_dequeue`、`RR_pick_next`、`RR_proc_tick` 五个静态函数，并定义 `struct sched_class default_sched_class`（`name = "RR_scheduler"`）。`pick_next` 只选择队首、不出队，出队由框架 `schedule()` 负责。不要修改 `sched_init()` 和其它文件。
+
+[RELY]
+- `kern/schedule/sched.h`：`struct sched_class`（`name/init/enqueue/dequeue/pick_next/proc_tick`）、`struct run_queue`（`run_list/proc_num/max_time_slice/lab6_run_pool`）、`MAX_TIME_SLICE`（5）；
+- `kern/process/proc.h`：`struct proc_struct` 的 `rq`、`run_link`、`time_slice`、`need_resched`，以及 `le2proc(le, run_link)`；
+- `libs/list.h`：`list_init`、`list_add_before`、`list_del_init`、`list_next`、`list_empty`；`kern/debug/assert.h` 的 `assert`；`default_sched.h` 的 `extern struct sched_class default_sched_class`。
+
+[GUARANTEE]
+五个静态函数 + `struct sched_class default_sched_class` 的定义（与 `default_sched.h` 的 `extern` 声明一致），全部写在 `default_sched.c` 内；不新增全局状态，不改其它文件。
+
+[SPECIFICATION]
+1. `RR_init(rq)`：`list_init(&rq->run_list);`、`rq->proc_num = 0;`、`rq->max_time_slice = MAX_TIME_SLICE;`（框架自测直接断言 `max_time_slice`，必须在这里设置）；
+2. `RR_enqueue(rq, proc)`：`assert(list_empty(&proc->run_link));` 防止重复入队；若 `proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice` 则重置为 `rq->max_time_slice`；`proc->rq = rq;`；`list_add_before(&rq->run_list, &proc->run_link);` 插到队尾（FIFO）；`rq->proc_num++;`；
+3. `RR_dequeue(rq, proc)`：`assert(!list_empty(&proc->run_link) && proc->rq == rq);`；`list_del_init(&proc->run_link);`；`proc->rq = NULL;`；`rq->proc_num--;`；
+4. `RR_pick_next(rq)`：`list_entry_t *le = list_next(&rq->run_list);` 若 `le == &rq->run_list` 返回 `NULL`；否则返回 `le2proc(le, run_link)`；只查看队首，不出队、不改时间片；
+5. `RR_proc_tick(rq, proc)`：`proc->time_slice > 0` 时减一；若 `proc->time_slice == 0` 置 `proc->need_resched = 1`；
+6. `default_sched_class`：`.name = "RR_scheduler"`，五个函数指针分别指向上述函数；
+7. Pre-Condition：`rq` 由 `sched_init()` 或框架自测初始化；Post-Condition：任何时刻 `run_link`、`proc->rq`、`proc_num` 三者一致；空队列时 `pick_next` 返回 `NULL`。
+````
+
+**实现迭代过程：**
+
+1. **初版**：按指导书的"基本思路"把五项接口规格写成提示词，AI 生成的 `default_sched.c` 首次编译即通过 `[Test RR Scheduler]` 自测（`name == "RR_scheduler"`、`proc_num`、`max_time_slice`、入队补时间片、`pick_next` 不出队、`proc_tick` 置 `need_resched`、`dequeue` 后 `proc_num == 0` 均满足）。
+2. **对照自测逐条检查边界**：`tools/test_lab6.c` 用清零的 mock `run_queue` 调 `init`，若忘记设置 `max_time_slice` 第一段就失败；mock 进程只 `memset` + `list_init(&run_link)`，因此 `enqueue` 的 `assert(list_empty(&run_link))` 必须依赖自环节点；`pick_next` 若在内部顺手出队，`schedule()` 随后还会 `dequeue` 一次导致重复删除。将这些约定写死在提示词 `[SPECIFICATION]` 中，定稿实现未再出现这些错误。
+3. **集成验证**：在本地用 lab5 的 `pmm.c` / `vmm.c` / `switch.S` 与一个临时 `schedule()` 补齐部分三的代码（仅用于验证部分一，未提交）后运行 `make grade`：`[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`，`priority` 在 RR 下能跑完并输出全部检查项，总分 60/60。整树最终结果与截图见第五节。
 
 ---
 
