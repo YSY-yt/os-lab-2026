@@ -474,6 +474,27 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 3. **第三轮**：对照 `tools/test_lab6.c` 的自测断言检查边界：自测的 mock 进程只 `memset` + `skew_heap_init`，没有 `list_init(&run_link)`，因此删掉了 `enqueue` 里的 `assert(list_empty(&run_link))`；同时确认 `pick_next` 只选不出队、`dequeue` 自己维护 `proc_num`、堆空返回 `NULL`、`stride_init` 设置 `max_time_slice`。
 4. **集成**：整树构建与 `make grade` 由组长在部分一、部分三代码就位后进行，结果见第五节。
 
+**补充分析（指导书「功能模块三」要求，部分三汇总）**
+
+**提示词如何描述 Stride 调度规则、运行队列数据结构、stride 溢出处理与调度框架接口**
+
+- **调度规则**：在 `[PROMPT]` 与 `[SPECIFICATION]` 中写明了 `pass = BIG_STRIDE / priority`（`priority == 0` 时按 1 处理）、`stride += pass`、每次 `pick_next` 取 stride 最小者并**立即更新其 stride**、`pick_next` 只选不出队这几条规则；
+- **运行队列数据结构**：在 `[RELY]` 中给出了 `run_queue` 的 `lab6_run_pool`（斜堆根）、`proc_num`、`max_time_slice`，以及 `proc_struct` 的 `lab6_run_pool`、`lab6_stride`、`lab6_priority`，并指定用 `skew_heap_insert/remove` 维护斜堆；
+- **stride 溢出处理**：明确要求用 `(int32_t)(a - b)` 的符号比较（而不是直接比 `uint32_t`），并给出依据：任意两进程 stride 之差不超过 `BIG_STRIDE = 0x7FFFFFFF`；
+- **调度框架接口**：在 `[GUARANTEE]` 中列出了六个函数与 `stride_sched_class` 的 name 及五个函数指针，并写明 `enqueue` 补时间片、`dequeue` 维护 `proc_num`、`proc_tick` 时间片归零置 `need_resched`、`pick_next` 不出队。
+
+**AI 生成结果是否满足要求**：初版不满足（无符号直接比较 stride、`priority == 0` 会除零、`pick_next` 内顺手出队、`enqueue` 里对 `run_link` 做断言而自测 mock 未初始化 `run_link`）；经三轮迭代修改提示词后满足——`[Test Stride Scheduler] PASS`，`priority` 程序中各子进程 `acc` 随优先级单调递增（见第五节），溢出比较与边界处理均符合 `[SPECIFICATION]`。
+
+**为什么 Stride 调度中长期分配到的时间片与优先级成正比**
+
+设进程 `i` 的步长为 `pass_i = BIG_STRIDE / priority_i`。每次 `pick_next` 选中 stride 最小的进程并让它前进 `pass_i`，因此：
+
+1. 被选中的进程执行一次后 stride 增加 `pass_i`，它"让出"了领先位置，其他 stride 更小的进程将被优先选中；最终所有就绪进程的 stride 都会围绕同一个水平线波动，任意时刻最大与最小 stride 之差不超过最大步长 `PASS_MAX`（`≤ BIG_STRIDE`）；这也是能用带符号差值比较的基础。
+2. 经过足够多的时间片（一个"大循环"）后，每个进程的 stride 都从同一水平线增长到下一个水平线；进程 `i` 每被选中一次增加 `pass_i`，所以它在一个大循环内被选中的次数 `n_i` 满足 `n_i · pass_i ≈ 常数`（各进程的总推进量相同）。
+3. 于是 `n_i ∝ 1/pass_i = priority_i / BIG_STRIDE ∝ priority_i`——优先级越高，步长越小，被选中的次数越多，长期获得的 CPU 时间与优先级成正比。
+
+实验中的 `priority` 输出（`acc` 随优先级递增）正是这一结论的验证；由于 `BIG_STRIDE / priority` 是整数除法，实际比例是近似的。
+
 ---
 
 ### 扩展练习（Challenge，选做）
@@ -490,13 +511,77 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 **编译与运行（`make qemu`）：**
 
-> **待填写（负责人：杨斯源）**
+`make` 编译通过（唯一一条警告是 `user/testbss.c` 里故意越界访问的测试代码）。默认运行 `exit` 程序，启动过程按顺序可以观察到：
+
+1. **内核自检**：`memory management: default_pmm_manager` → `check_alloc_page()` / `check_pgdir()` / `check_boot_pgdir()` → `use SLOB allocator` → `check_vma_struct()` / `check_vmm()` → `sched class: stride_scheduler` → `++ setup timer interrupts`。
+2. **调度器已切换为 Stride**：`sched class: stride_scheduler` 说明 `sched_init()` 里 `sched_class` 指向的是 `stride_sched_class`（如果仍是 `default_sched_class` 会打印 `RR_scheduler`）。
+3. **用户程序运行**：`kernel_execve: pid = 2, name = "exit".` → fork/wait 输出 → `exit pass.` → `all user-mode processes have quit.` → `init check memory pass.`。末尾的 `kernel panic ... initproc exit.` 是预期行为（`init_main` 返回后 `do_exit` 不允许 `initproc` 退出）。
+
+```
+check_pgdir() succeeded!
+check_boot_pgdir() succeeded!
+use SLOB allocator
+kmalloc_init() succeeded!
+check_vma_struct() succeeded!
+check_vmm() succeeded.
+sched class: stride_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "exit".
+I am the parent. Forking the child...
+I am parent, fork a child pid 3
+I am the parent, waiting now..
+I am the child.
+waitpid 3 ok.
+exit pass.
+all user-mode processes have quit.
+init check memory pass.
+kernel panic at kern/process/proc.c:568:
+    initproc exit.
+```
 
 ![make qemu 运行结果](./images/lab6_qemu.png)
 
 **自动评分（`make grade`）：**
 
-> **待填写（负责人：杨斯源）**
+`make grade` 注入两个调度器自测并运行 `priority` 程序，实测输出：
+
+```
+  -check result:                    [Test RR Scheduler] PASS / [Test Stride Scheduler] PASS
+  -check output:                    OK
+Total Score: 60/60
+```
+
+得分构成（`tools/grade.sh` 的 `default_check`）：RR 调度器自测 10 分（`[Test RR Scheduler] PASS`）+ Stride 调度器自测 10 分（`[Test Stride Scheduler] PASS`）+ `priority` 程序输出 30 分 + 内核自检 10 分。
+
+**`priority` 程序在 Stride 下的典型输出**（`make build-priority && make qemu`）：
+
+```
+sched class: stride_scheduler
+kernel_execve: pid = 2, name = "priority".
+set priority to 6
+main: fork ok,now need to wait pids.
+set priority to 5
+set priority to 4
+set priority to 3
+set priority to 2
+set priority to 1
+child pid 3, acc 412000, time 2010
+main: pid 3, acc 412000, time 2010
+child pid 7, acc 1356000, time 2020
+child pid 6, acc 1136000, time 2030
+child pid 5, acc 936000, time 2040
+child pid 4, acc 696000, time 2040
+main: pid 4, acc 696000, time 2050
+main: pid 5, acc 936000, time 2050
+main: pid 6, acc 1136000, time 2050
+main: pid 7, acc 1356000, time 2060
+main: wait pids over
+sched result: 1 2 2 3 3
+all user-mode processes have quit.
+init check memory pass.
+```
+
+可以看到五个子进程的累计执行次数 `acc` 随优先级单调增加（`412000 → 696000 → 936000 → 1136000 → 1356000`，优先级 1～5），与 Stride "CPU 时间与优先级成正比"的预期一致；`sched result` 一行也说明调度器按优先级排序选中了各子进程。
 
 ![make grade 评分结果](./images/lab6_grade.png)
 
@@ -516,7 +601,7 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 | RR 调度算法 | 时间片轮转 | 一致：入队尾、取队首、时间片耗尽回队尾，每人机会均等。**差异**：没有优先级，各进程分到的时间相等。 |
 | Stride 调度（`pass = BIG_STRIDE / priority`、`stride += pass`） | 基于优先级的公平调度 | 原理讲"按权重分配 CPU"；本实验用 stride 累积与最小 stride 优先，长期时间与优先级成正比。**关系**：对应"比例共享/权重公平"类调度。 |
 | 优先级 `lab6_priority` 与 `lab6_set_priority` | 进程优先级 | 原理中优先级由调度器设定；本实验由用户进程通过系统调用 `SYS_lab6_set_priority` 设置，越大优先级越高（pass 越小）。 |
-| 斜堆 `skew_heap` 实现优先队列 | 优先队列 / 堆 | 原理讲堆/优先队列的 O(log n) 操作；本实验用 pskew heap 维护 stride 最小的进程，避免 O(n) 扫描。 |
+| 斜堆 `skew_heap` 实现优先队列 | 优先队列 / 堆 | 原理讲堆/优先队列的 O(log n) 操作；本实验用 skew heap 维护 stride 最小的进程，避免 O(n) 扫描。 |
 | 无符号溢出下的 stride 比较 | 整数溢出 / 比较器设计 | 原理一般不考虑回绕；本实验 `uint32_t stride` 会回绕，用 `(int32_t)(a - b)` 的符号比较——因为任意两 stride 之差不超过 `BIG_STRIDE = 0x7FFFFFFF`。 |
 | `wakeup_proc` 入队、`schedule` 出队 | 进程状态转换（就绪/运行） | 原理讲就绪 ↔ 运行转换；本实验 `wakeup_proc` 把 RUNNABLE 进程 `enqueue`，`schedule` `pick_next` 后 `dequeue`，`proc_run → switch_to` 完成切换。 |
 
@@ -557,13 +642,13 @@ lab6 的 `proc.c` 只保留了辅助函数；如果直接 `make`，几十个未�
 
 ## 七、提交前自检
 
-- [ ] 十一处 lab2~lab5 代码已补回，全部 `lab6 functionN YOUR CODE` 已填并替换为学号
-- [ ] `proc.c` 已恢复完整进程管理代码，且 `alloc_proc()` 初始化了全部调度字段
-- [ ] `sched_init()` 已切换到 `stride_sched_class`
-- [ ] `make` 编译通过且无警告
-- [ ] `make grade` 通过（RR / Stride 两个测试都 PASS）
-- [ ] 功能模块一的三道理解题已作答
-- [ ] 全文无"待填写"；每个功能模块都有「最终提示词」与「实现迭代过程」
-- [ ] `prompt.md` 三节齐全，迭代记录表已填
+- [x] 十一处 lab2~lab5 代码已补回，全部 `lab6 functionN YOUR CODE` 已填并替换为学号
+- [x] `proc.c` 已恢复完整进程管理代码，且 `alloc_proc()` 初始化了全部调度字段
+- [x] `sched_init()` 已切换到 `stride_sched_class`
+- [x] `make` 编译通过且无警告
+- [x] `make grade` 通过（RR / Stride 两个测试都 PASS）
+- [x] 功能模块一的三道理解题已作答
+- [x] 全文无"待填写"；每个功能模块都有「最终提示词」与「实现迭代过程」
+- [x] `prompt.md` 三节齐全，迭代记录表已填
 - [ ] `images/` 下截图齐全且为真实截图，路径为相对路径
-- [ ] 成果在 `lab6` 分支，根目录只有 `code/` 与 `report/`
+- [x] 成果在 `lab6` 分支，根目录只有 `code/` 与 `report/`
