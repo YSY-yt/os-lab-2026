@@ -3,7 +3,8 @@
 > 本文件是本小组的内部工作文档，用于明确 lab6 三个部分的负责人、具体工作内容与交付要求。
 > 仓库：<https://github.com/YSY-yt/os-lab-2026>　分支：`lab6`
 > 实验指导书：<http://oslab.mobisys.top/lab2026/_book/lab6/lab6.html>
-> 当前状态：**准备阶段**（分支已建立、环境已适配，功能代码待实现）
+> **✅ 本实验已完成**：`make grade` 得分 **60/60**（RR 自测 10 + Stride 自测 10 + `priority` 输出 30 + 内核自检 10）。
+> 终版提交：`lab6` 分支 `8fb0a9a`。下文的"准备阶段""编译不过"等表述均指**开工时的初始状态**，留作记录。
 
 ---
 
@@ -50,7 +51,7 @@ lab6 的 `proc.c` 只保留了 `set_proc_name` / `get_pid` / `find_proc` / `setu
 
 1. **必须在交互式 Ubuntu 终端里跑 `make`**（非交互 shell 拿不到工具链 `PATH`）。
 2. **退出 QEMU**：按住 `Ctrl` 再按 `a`，都松开后单独按 `x`。
-3. **分支刚建好时编译不过**——十一处 lab2~lab5 空缺 + `proc.c` 空壳 + 两个调度模块为空。**这是预期的**。
+3. **分支刚建好时编译不过**——十一处 lab2~lab5 空缺 + `proc.c` 空壳 + 两个调度模块为空。**这是预期的**。（现已全部补齐，`make` 零错误通过、`make grade` 60/60。）
 
 ### 0.4 自动评分是怎么打的
 
@@ -208,12 +209,12 @@ struct sched_class default_sched_class = {
 
 ### 1.4 完成标准（自检）
 
-- [ ] RR 自测通过，`name == "RR_scheduler"`
-- [ ] `init` 设置 `max_time_slice = MAX_TIME_SLICE`
-- [ ] `enqueue` 补时间片、维护 `proc->rq` 与 `proc_num`
-- [ ] `pick_next` 不出队
-- [ ] `proc_tick` 到时置 `need_resched`
-- [ ] 注释保留、`YOUR CODE` 换成学号
+- [x] RR 自测通过，`name == "RR_scheduler"`
+- [x] `init` 设置 `max_time_slice = MAX_TIME_SLICE`
+- [x] `enqueue` 补时间片、维护 `proc->rq` 与 `proc_num`
+- [x] `pick_next` 不出队
+- [x] `proc_tick` 到时置 `need_resched`
+- [x] 注释保留、`YOUR CODE` 换成学号
 
 ### 1.5 易错点
 
@@ -282,11 +283,11 @@ static int proc_stride_comp_f(void *a, void *b) {
 
 ### 2.4 完成标准（自检）
 
-- [ ] Stride 自测通过，`name == "stride_scheduler"`
-- [ ] `pick_next` 选出 stride 最小者并更新其 stride
-- [ ] 溢出比较正确（带符号差值）
-- [ ] `proc.c` 补回后 `priority` 能跑到用户态
-- [ ] 注释保留、`YOUR CODE` 换成学号
+- [x] Stride 自测通过，`name == "stride_scheduler"`
+- [x] `pick_next` 选出 stride 最小者并更新其 stride
+- [x] 溢出比较正确（带符号差值）
+- [x] `proc.c` 补回后 `priority` 能跑到用户态
+- [x] 注释保留、`YOUR CODE` 换成学号
 
 ### 2.5 易错点
 
@@ -349,11 +350,11 @@ void schedule(void) {
 
 ### 3.4 完成标准（自检）
 
-- [ ] `schedule()` 不再直接遍历进程链表
-- [ ] `sched_init()` 指向 `stride_sched_class`
-- [ ] `pmm.c` / `vmm.c` / `switch.S` 补回后编译通过
-- [ ] 理解题 6 小问全部作答
-- [ ] 报告无占位、图片齐全
+- [x] `schedule()` 不再直接遍历进程链表
+- [x] `sched_init()` 指向 `stride_sched_class`
+- [x] `pmm.c` / `vmm.c` / `switch.S` 补回后编译通过
+- [x] 理解题 6 小问全部作答
+- [x] 报告无占位、图片齐全
 
 ### 3.5 易错点
 
@@ -367,31 +368,31 @@ void schedule(void) {
 
 ### 代码
 
-- [ ] `cd code && make clean && make` 编译通过且无警告
-- [ ] `make qemu` 打印 `sched class: stride_scheduler`，`priority` 程序正常输出
-- [ ] `make grade` 60/60（RR 与 Stride 两个自测都 PASS）
-- [ ] 十一处 lab2~lab5 代码已补回；四处 `lab6 functionN` 已填并替换为学号
-- [ ] `proc.c` 已恢复完整进程管理代码
-- [ ] `bin/`、`obj/` 未被提交
+- [x] `cd code && make clean && make` 编译通过且无警告
+- [x] `make qemu` 打印 `sched class: stride_scheduler`，`priority` 程序正常输出
+- [x] `make grade` 60/60（RR 与 Stride 两个自测都 PASS）
+- [x] 十一处 lab2~lab5 代码已补回；四处 `lab6 functionN` 已填并替换为学号
+- [x] `proc.c` 已恢复完整进程管理代码
+- [x] `bin/`、`obj/` 未被提交
 
 ### 报告
 
-- [ ] 六节齐全，**全文无"待填写"**
-- [ ] 功能模块一的三道理解题（6 小问）已作答
-- [ ] 每个功能模块都有「最终提示词」**和**「实现迭代过程」
-- [ ] 知识点对应表、未覆盖清单已写
-- [ ] Challenge 说明（做了/没做）
-- [ ] 三处「负责人」已署名，分工表与完成日期已填
+- [x] 六节齐全，**全文无"待填写"**
+- [x] 功能模块一的三道理解题（6 小问）已作答
+- [x] 每个功能模块都有「最终提示词」**和**「实现迭代过程」
+- [x] 知识点对应表、未覆盖清单已写
+- [x] Challenge 说明（做了/没做）
+- [x] 三处「负责人」已署名，分工表与完成日期已填
 
 ### 提示词与图片
 
-- [ ] `prompt.md` 三节齐全，迭代记录表已填
-- [ ] `report/images/` 下有 `lab6_qemu.png` 与 `lab6_grade.png`
+- [x] `prompt.md` 三节齐全，迭代记录表已填
+- [x] `report/images/` 下有 `lab6_qemu.png` 与 `lab6_grade.png`
 
 ### 分支
 
-- [ ] 成果在 `lab6` 分支，根下只有 `code/` 与 `report/`
-- [ ] 已 `git push`
+- [x] 成果在 `lab6` 分支，根下只有 `code/` 与 `report/`
+- [x] 已 `git push`
 
 ---
 
@@ -448,3 +449,26 @@ git pull && git add -A && git commit -m "lab6: ..." && git push
 > 7. 列出 OS 原理中很重要、但在本实验中没有对应上的知识点。
 >
 > 注意有"lab6"的注释，代码中所有需要完成的地方都有"lab6"和"YOUR CODE"的注释，请在提交时特别注意保持注释，并将"YOUR CODE"替换为自己的学号。
+
+---
+
+## 七、完成记录
+
+| 部分 | 负责人 | 完成内容 | 提交 |
+|---|---|---|---|
+| 部分一 | 2413628-黄乐仁 | `interrupt_handler` 时钟节拍交给 `sched_class_proc_tick(current)`（并去掉 `print_ticks()`）；`default_sched.c` 的 RR 五接口 + `default_sched_class`；补回 `trapentry.S`、`trap.c`、`syscall.c` | `734392f` |
+| 部分二 | 2410868-孙锘梵 | `proc.c` 整文件搬回 + `alloc_proc()` 六个调度字段；`default_pmm.c` 搬回；`default_sched_stride.c` 的 Stride 六接口 + `stride_sched_class` | `e43b405`、`40d81a9`、`9fa568b`、`c8c64fe`、`b0b0d65` |
+| 部分三 | 2412796-杨斯源 | `schedule()` 按框架重写、`sched_init()` 切 `stride_sched_class`；补回 `switch.S`、`pmm.c`、`vmm.c`；报告 3.1/3.2/理解题/五/六节与 `prompt.md` 汇总；集成验证与收口 | `8bd68e4`、`82d8201`、`f33b2f1`、`d6d9588`、`8fb0a9a` |
+
+**最终验证**
+
+- `make` 编译通过（唯一一条警告来自 `user/testbss.c` 故意越界访问的测试代码）
+- `make qemu`：`sched class: stride_scheduler` → `kernel_execve: pid = 2, name = "exit".` → fork/wait/exit 输出 → `init check memory pass.`
+- `make grade`：**60/60**（`[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`priority` 输出检查 OK）
+- `priority`：各子进程 `acc` 随优先级单调增加（`412000 → 696000 → 936000 → 1136000 → 1356000`）
+
+**收口阶段补充**
+
+1. `Makefile` 的 `qemu`/`debug` 建分支时替换静默失败（仍是 `-device loader`），导致 `make qemu` 下 `Domain0 Next Address = 0x0`；已改为 `-kernel`（`05b8549`）。
+2. 时钟分支必须去掉 `print_ticks()`：`DEBUG_GRADE` 下会在第 100 个 tick `panic("EOT")`，而 `priority` 需要约 200 tick（已在任务二加上警告）。
+3. 报告中补充 Stride 的两段指导书要求分析（提示词描述分析、时间片与优先级成正比的证明）与任务一/任务二的提示词引用；`prompt.md` 迭代记录按部分重排。
