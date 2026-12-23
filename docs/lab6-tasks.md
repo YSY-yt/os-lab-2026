@@ -157,9 +157,11 @@ case IRQ_S_TIMER:
     if (current != NULL) {
         sched_class_proc_tick(current);   // ③ 把节拍交给调度类
     }
-    if (ticks % TICK_NUM == 0) print_ticks();   // ④ 统计输出
     break;
 ```
+
+> ⚠️ **不要再调用 `print_ticks()`**（lab3~lab5 的 `if (ticks % TICK_NUM == 0) print_ticks();` 要删掉）。
+> 原因：`print_ticks()` 在 `DEBUG_GRADE` 下会 `panic("EOT: kernel seems ok.")`，而 `make grade` 是带 `-DDEBUG_GRADE` 跑的；lab6 的 `priority` 程序要跑约 200 个 tick（约 2 秒），到第 100 个 tick 就会被 `print_ticks()` 提前 panic，导致 `all user-mode processes have quit.` / `init check memory pass.` 缺失、直接扣 30 分。这一点已在组长机器上用临时补全的代码实测确认（去掉 `print_ticks()` 后 `make grade` 60/60）。
 
 > 不要在中断里直接写"时间片减一"，那是调度类的职责；`sched_class_proc_tick` 内部会对 `idleproc` 直接置 `need_resched`。
 
