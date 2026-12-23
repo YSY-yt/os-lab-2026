@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab 6: 调度器框架与调度算法（Round-Robin / Stride） |
 | **小组成员** | 2412796-杨斯源（组长）、2413628-黄乐仁、2410868-孙锘梵 |
-| **完成日期** | 待填写 |
+| **完成日期** | 2026-12-23 |
 
 ### 小组分工
 
@@ -39,18 +39,18 @@
 
 | 成员 | AI 编程工具 | 底层模型 | 备注 |
 |------|------------|---------|------|
-| 2412796-杨斯源 | 待填写 | 待填写 | |
-| 2413628-黄乐仁 | 待填写 | 待填写 | |
-| 2410868-孙锘梵 | 待填写 | 待填写 | |
+| 2412796-杨斯源 | Claude Code（终端 Agent） | DeepSeek V4 Flash | |
+| 2413628-黄乐仁 | Claude Code（终端 Agent） | DeepSeek V4 Flash | |
+| 2410868-孙锘梵 | DeepSeek Harness | DeepSeek v4.1-Flash | |
 
 **运行环境：**
 
 | 组件 | 版本 / 包名 |
 |------|-------------|
-| 操作系统 | 待填写 |
-| 交叉编译器 | 待填写 |
-| 模拟器 | 待填写 |
-| 调试器 | 待填写 |
+| 操作系统 | Ubuntu 24.04.5 LTS（WSL2） |
+| 交叉编译器 | `riscv64-unknown-elf-gcc` 15.1.0 |
+| 模拟器 | `qemu-system-riscv64` 8.2.2（apt 包 `qemu-system-misc`，自带 OpenSBI v1.3） |
+| 调试器 | `gdb-multiarch` 15.1 |
 
 **本实验做的环境适配**（与 lab2~lab5 同源，已提交在 `code/` 内）：
 
@@ -68,14 +68,55 @@
 
 ### 3.1 本章节的逻辑主线
 
-> **待填写（负责人：杨斯源）**
-> 建议围绕：本章把 lab5 里"写死在 `schedule()` 里的 FIFO"改造成"框架 + 调度类"。
-> 主线：先补回前序代码 → 让 PCB 具备调度字段（`alloc_proc`）→ 让时钟中断把节拍交给调度类（`interrupt_handler`）→ 用 RR 跑通框架 → 用 Stride 替换策略并验证优先级比例。
+本章要解决的问题是：**把 lab5 里"写死在 `schedule()` 中的 FIFO 调度"改成"调度器框架 + 可替换的调度类"**，并在这个框架上实现两种调度算法——时间片轮转（RR）与步进调度（Stride）。
+
+**第一条线索是"解耦"——调度流程与调度策略分开。** lab5 的 `schedule()` 直接遍历 `proc_list` 找一个 `PROC_RUNNABLE` 的进程，选谁、怎么排全写在函数里。lab6 引入 `struct sched_class`，用五个函数指针（`init` / `enqueue` / `dequeue` / `pick_next` / `proc_tick`）描述一个调度算法；`sched.c` 只负责"何时调用这些接口"（入队、选、出队、切换），至于"怎么选"由具体的调度类决定。于是加入一种新算法只需要实现一个 `sched_class`，框架一行不动。
+
+**第二条线索是"框架的运行队列与 PCB 字段"。** 框架引入了 `struct run_queue`：里面既有链表头 `run_list`（RR 用），也有斜堆指针 `lab6_run_pool`（Stride 用）；PCB 也新增了 `rq`、`run_link`、`time_slice`、`lab6_run_pool`、`lab6_stride`、`lab6_priority`。`alloc_proc()` 必须在创建进程时把这几个字段初始化好，否则调度类第一次入队就会踩到未初始化的链表/斜堆节点。
+
+**第三条线索是"时钟节拍如何驱动调度"。** lab5 的时钟中断只做 `ticks++`；lab6 要求时钟分支调用 `sched_class_proc_tick(current)`：当前进程不是 `idleproc` 时交给调度类的 `proc_tick` 扣时间片、减到 0 置 `need_resched`；是 `idleproc` 时直接置 `need_resched`。这样"时间片用完该换谁"仍由调度类决定，中断处理本身不掺任何算法。
+
+**第四条线索是"两种算法的递进"。** 先做 RR：它只用链表、逻辑最直白，用来验证框架的五个接口是否接通（入队、出队、选、时间片）。再做 Stride：它按"优先级越高、步长越小、被选中越频繁"的规则分配 CPU 时间，用斜堆当优先队列、用带符号差值比较处理 32 位无符号回绕；最后把 `sched_init()` 的 `sched_class` 切成 `stride_sched_class`，让 `priority` 程序验证"CPU 时间与优先级成正比"。
+
+整章的调用链可以概括为：
+
+```
+sched_init(): sched_class = &stride_sched_class; rq->max_time_slice = MAX_TIME_SLICE; sched_class->init(rq)
+       ↓
+时钟中断: trap → interrupt_handler(IRQ_S_TIMER) → clock_set_next_event → sched_class_proc_tick(current)
+       ↓                                                  ├─ current != idleproc → sched_class->proc_tick → 时间片--，到 0 置 need_resched
+       ↓                                                  └─ current == idleproc → 直接置 need_resched
+trap 返回前: current->need_resched → schedule()
+       ↓
+schedule(): 关中断 → 清 need_resched → 若 current 可运行则 sched_class_enqueue(current)
+        → next = sched_class_pick_next() → sched_class_dequeue(next)
+        → next 为空则 next = idleproc → proc_run(next) → switch_to(next)
+```
 
 ### 3.2 功能的逐步实现
 
-> **待填写（负责人：杨斯源）**
-> 建议按"为什么是这个顺序"写：补回 → 框架准备（PCB 字段、时钟节拍）→ RR（最简策略，验证框架正确）→ Stride（复杂策略，验证可控性）→ 切换与验证。
+本章按如下顺序逐步实现，每一步都为下一步提供前提：
+
+1. **先补回 lab2~lab5 的代码。**
+   → 为什么最先做？本实验的骨架把前几次实验的代码都挖空了，其中 `proc.c` 是**整文件空壳**（只剩辅助函数与 `lab6_set_priority`）。不补回则编译都过不去：`page_init`、`page_insert`、`copy_range`、`syscall`、`trap` 的 handler 都是后面所有运行路径的依赖。
+
+2. **让 PCB 具备调度字段**（`alloc_proc()` 的 lab6 更新）。
+   → 为什么先做这个？调度类操作的最小对象就是 PCB；`rq` / `run_link` / `time_slice` / `lab6_run_pool` / `lab6_stride` / `lab6_priority` 不初始化，调度类一入队就会读到垃圾值。
+
+3. **让时钟中断把节拍交给调度类**（`interrupt_handler()` 的 lab6 更新）。
+   → 为什么接着做？调度依赖时间片消耗；在中断里调用 `sched_class_proc_tick(current)` 才能让"时间片用完 → `need_resched` → 返回时 `schedule()`"这条链转起来，而且把具体算法留给调度类。
+
+4. **把 `schedule()` 按框架重写**。
+   → 为什么在写调度类之前做？这是框架的"主干"：它决定什么时候入队/出队/选谁/切谁。旧的 lab5 版本直接遍历 `proc_list`，完全绕过了 `sched_class`——不改它，后面写的 RR/Stride 根本不会被调用。
+
+5. **实现 Round-Robin 调度类**（`RR_init/enqueue/dequeue/pick_next/proc_tick` + `default_sched_class`）。
+   → 为什么先做 RR？它只需要一条链表、逻辑最简单，正好用来验证框架的五个接口和"入队-选择-出队-时间片"的闭环是否接通；通过测试后再做更复杂的算法，出问题时更容易判断是框架还是算法。
+
+6. **实现 Stride 调度类**（六个函数 + `stride_sched_class`），并在 `sched_init()` 中把 `sched_class` 切成它。
+   → 为什么最后做？Stride 不仅要正确选进程，还要处理优先级、`pass` 计算和 32 位无符号回绕；它复用前面已经验证过的框架接口，只需要把"怎么选"换成斜堆即可。
+
+7. **验证**：`make grade` 注入两个调度器自测（RR、Stride 各 10 分）并运行 `priority` 程序（30 分）+ 内核自检（10 分），共 60 分。
+   → 为什么这样安排？失败点自然收敛：自测挂说明调度类接口有问题，`priority` 挂说明整个调度链路或切换有问题。
 
 ---
 
@@ -135,13 +176,117 @@ proc->lab6_priority = 1;
 
 **任务三：理解题**（报告分析，6 小问）
 
-> **待填写（负责人：杨斯源）**
-> 1. `struct sched_class` 各函数指针的作用与调用时机，为什么要用函数指针解耦；
-> 2. 比较 lab5 与 lab6 的 `struct run_queue`，说明为什么同时需要链表与斜堆；
-> 3. `sched_init()` / `wakeup_proc()` / `schedule()` 在 lab6 中的变化；
-> 4. 从内核启动到调度器初始化完成的流程，`default_sched_class` 如何接入；
-> 5. 完整调度流程图（时钟中断 → `proc_tick` → `schedule()` → 调度类接口），`need_resched` 的作用；
-> 6. 添加新调度算法（如 Stride）需要改哪些代码，框架为什么便于切换。
+**（1）`struct sched_class` 各函数指针的作用与调用时机，为什么用函数指针解耦**
+
+| 函数指针 | 作用 | 调用时机 / 调用者 |
+|---|---|---|
+| `init(rq)` | 初始化运行队列（清空链表/斜堆、`proc_num = 0`、设定 `max_time_slice`） | 内核启动时 `sched_init()` 调用一次 |
+| `enqueue(rq, proc)` | 把一个就绪进程放进运行队列（补时间片、入链表或斜堆、`proc_num++`） | `schedule()` 里当 `current` 仍可运行时入队；`wakeup_proc()` 唤醒新进程时入队 |
+| `dequeue(rq, proc)` | 把进程从运行队列取出（出队/出堆、`proc_num--`） | `schedule()` 选中 `next` 之后调用（`pick_next` 本身不出队） |
+| `pick_next(rq)` | 从运行队列中选出下一个要运行的进程（RR 取队首；Stride 取 stride 最小者并更新其 stride） | `schedule()` 里入队 `current` 之后调用 |
+| `proc_tick(rq, proc)` | 每个时钟节拍消耗当前进程的时间片，减到 0 置 `need_resched` | 时钟中断 → `sched_class_proc_tick(current)` → 当前不是 `idleproc` 时调用 |
+
+用**函数指针**而不是把调度函数写死，是因为"框架要做什么"（何时入队、何时选、何时切）与"算法怎么做"（按 FIFO 选还是按 stride 选）是两件独立的事。把算法暴露成一组函数指针，框架只依赖 `struct sched_class` 这个抽象接口，具体算法（RR、Stride、FIFO、CFS……）作为不同的 `sched_class` 实例存在；切换算法只需要改 `sched_init()` 里的一行赋值。这与 OS 原理里的"调度器与调度策略分离"一致，也是 C 语言里模拟面向对象（多态）的常见写法（Linux 的 `sched_class` 就是同一套思路）。
+
+**（2）比较 lab5 与 lab6 的 `struct run_queue`，为什么同时需要链表与斜堆**
+
+| | lab5 | lab6 |
+|---|---|---|
+| 有没有 `run_queue` | **没有**；所有进程都挂在全局 `proc_list` 上，`schedule()` 直接遍历它找 `PROC_RUNNABLE` | 有 `struct run_queue`：`run_list`（链表头）、`proc_num`（队列中进程数）、`max_time_slice`、`lab6_run_pool`（斜堆根指针） |
+| 谁是"就绪队列" | `proc_list` 同时包含可运行、睡眠、僵尸等各种进程，靠扫描时判断 `state` 过滤 | `run_queue` 里只放可运行的进程，由调度类负责进出 |
+| 队列结构 | 单一双向链表 | 链表 + 斜堆两种：RR 用 `run_list`，Stride 用 `lab6_run_pool` |
+| 时间片 | 没有 `time_slice` 字段 | PCB 有 `time_slice`，`run_queue` 有 `max_time_slice` |
+
+lab6 的运行队列需要同时容纳两种数据结构，是因为两种算法的"选下一个"需求不同：
+
+- **RR** 需要"按入队顺序轮转"——用**双向链表**，入队加到队尾、`pick_next` 取队首，O(1)；
+- **Stride** 需要"每次取 stride 最小者、并且维护有序性"——用**斜堆（skew heap）**这个优先队列，插入/删除/取堆顶都是 O(log n) 摊销，比每次扫描整条链表 O(n) 高效得多；`priority` 程序有多个优先级不同的进程，正是用它验证比例。
+
+框架把两个字段放在同一个 `run_queue` 里，让不同的调度类各自使用自己需要的那个：RR 只用 `run_list`（`lab6_run_pool` 忽略），Stride 只用 `lab6_run_pool`（`run_list` 仅 `list_init` 一下）。`proc_num` 和 `max_time_slice` 是两者共用的状态。
+
+**（3）`sched_init()` / `wakeup_proc()` / `schedule()` 在 lab6 中的变化及如何解耦**
+
+| 函数 | lab5 | lab6 |
+|---|---|---|
+| `sched_init()` | 不存在（lab5 没有调度类） | 新增：初始化 `timer_list`，**把 `sched_class` 指向具体调度类**（本实验最终指向 `stride_sched_class`），设置 `rq->max_time_slice = MAX_TIME_SLICE`，调 `sched_class->init(rq)`，打印 `sched class: <name>` |
+| `wakeup_proc()` | 只把 `state` 改为 `PROC_RUNNABLE`、`wait_state = 0` | 在 lab5 基础上，**当被唤醒的进程不是 `current` 时**调用 `sched_class_enqueue(proc)` 把它放进运行队列——"入队"这个动作委托给调度类 |
+| `schedule()` | 自己遍历 `proc_list`：按"当前非 idle 从下一个、idle 从头"找 `PROC_RUNNABLE`，找不到选 `idleproc`，再 `proc_run` | 不再遍历链表：清 `need_resched` → 若 `current` 仍可运行则 `sched_class_enqueue(current)` → `sched_class_pick_next()` → 选中则 `sched_class_dequeue(next)` → 为空退回 `idleproc` → `proc_run(next)`。**选谁、怎么排全部交给调度类** |
+
+解耦的关键是：lab6 的 `sched.c` 里再也没有任何算法判断（比如"当前是不是 idleproc""按什么顺序找"），只有对 `sched_class->xxx` 的通用调用；所有具体策略都在 `default_sched.c` / `default_sched_stride.c` 里。`wakeup_proc` 和 `schedule` 只负责"何时入队/出队/切换"，`sched_init` 负责"用哪个调度类"。
+
+**（4）从内核启动到调度器初始化完成的流程，`default_sched_class` 如何与框架建立关联**
+
+```
+kern_entry（entry.S）：建立启动页表、设置 sp、跳 kern_init
+kern_init（init.c）:
+    memset(bss) → cons_init() → dtb_init()
+    → pmm_init()          // 物理内存管理
+    → pic_init(); idt_init()
+    → vmm_init()          // 虚拟内存/地址空间
+    → sched_init()        // ★ 调度器初始化
+    → proc_init()         // 创建 idleproc / initproc（此时会用到 sched_class 的 enqueue）
+    → clock_init(); intr_enable()
+    → cpu_idle()          // 进入 idle 循环，need_resched 时调用 schedule()
+```
+
+`sched_init()` 的步骤：
+
+1. `list_init(&timer_list)`；
+2. `sched_class = &default_sched_class;`（lab6 默认是 RR；本实验最后改成 `&stride_sched_class`，即 Stride）；
+3. `rq = &__rq; rq->max_time_slice = MAX_TIME_SLICE;`；
+4. `sched_class->init(rq);`（调用具体调度类的 `init`，初始化 `run_list`/`lab6_run_pool`/`proc_num`）；
+5. `cprintf("sched class: %s
+", sched_class->name);`（启动日志里能看到 `sched class: stride_scheduler`）。
+
+**关联方式**：`default_sched.h` 里有 `extern struct sched_class default_sched_class;`（以及 `stride_sched_class`），`sched.c` `#include <default_sched.h>` 后就能通过 `&default_sched_class` 取到它的地址——`sched_init()` 用这个地址给全局指针 `sched_class` 赋值，从此框架的所有调度操作都通过 `sched_class->xxx` 调用 RR 的实现。两个类在各自的 `.c` 文件中定义并初始化 `.name` 与五个函数指针，最后由链接器把它们连进来。
+
+**（5）完整调度流程图与 `need_resched` 的作用**
+
+```
+                    ┌──────────────────────────────┐
+                    │  时钟中断（每 10ms 一次）      │
+                    └──────────────┬───────────────┘
+                                   ▼
+              trap → __alltraps → SAVE_ALL → trap_dispatch
+                                   │
+                    interrupt_handler(IRQ_S_TIMER)
+                                   │
+                 clock_set_next_event(); ticks++;
+                                   │
+                 sched_class_proc_tick(current)        ← 框架函数（sched.c）
+                    ├─ current != idleproc → sched_class->proc_tick(rq, current)
+                    │       └─ time_slice-- ; ==0 → current->need_resched = 1
+                    └─ current == idleproc → current->need_resched = 1
+                                   │
+                 trap() 返回前检查（仅在从用户态/系统调用返回时）：
+                    if (!in_kernel) {
+                        if (current->need_resched) schedule();   ← 调度点
+                    }
+                                   ▼
+              schedule()（关中断临界区）
+                  current->need_resched = 0
+                  if (current->state == PROC_RUNNABLE)
+                        sched_class_enqueue(current)   → 调度类 enqueue：入链表/斜堆
+                  next = sched_class_pick_next()        → 调度类 pick_next：RR 取队首 / Stride 取堆顶并更新 stride
+                  if (next) sched_class_dequeue(next)   → 调度类 dequeue：出队
+                  if (next == NULL) next = idleproc
+                  next->runs++
+                  if (next != current) proc_run(next)
+                                   ▼
+              proc_run(next)：current = next; 切 satp; switch_to(&prev->context, &next->context)
+```
+
+`need_resched` 的作用：它是**"该重新调度了"的标记**，把"发现该调度了"（时钟中断 / `do_yield` / `wakeup_proc` 等）与"真正执行调度"（`schedule()`）分开。中断处理里只置位、不立刻切换——因为中断上下文中直接切换会破坏当前执行流；等到陷阱返回的固定检查点（`trap()` 里 `if (current->need_resched) schedule();`）或 `cpu_idle()` 的循环里再真正调度。同时 `schedule()` 开头先把 `need_resched` 清 0，避免"刚调度完又被旧的标记立刻再调度一次"。
+
+**（6）添加新调度算法（如 Stride）需要改哪些代码，框架为什么便于切换**
+
+以从 RR 换成 Stride 为例，只需三步：
+
+1. **新增一个调度类文件**（`default_sched_stride.c`）：实现 `init` / `enqueue` / `dequeue` / `pick_next` / `proc_tick` 五个接口，并定义一个 `struct sched_class stride_sched_class = {...}`，填好 `name` 和五个函数指针；
+2. **在头文件声明它**（`default_sched.h` 中的 `extern struct sched_class stride_sched_class;`）——lab6 骨架已给出；
+3. **在 `sched_init()` 中切换**：把 `sched_class = &default_sched_class;` 改成 `sched_class = &stride_sched_class;`。
+
+除此之外，`sched.c` 的通用框架（`schedule`、`wakeup_proc`、`sched_class_proc_tick`）、`trap.c` 的时钟处理、`proc.c` 的进程管理都不需要改。这就是框架的价值：**调度策略被封装成一个 `sched_class` 实例，换算法就是换这个实例**；`proc.c` 的 PCB 预留了两种结构需要的字段（`run_link` 给链表、`lab6_run_pool` 给斜堆），也让新算法不用改数据结构。
 
 ---
 
@@ -261,10 +406,11 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 ### 扩展练习（Challenge，选做）
 
-> **待填写（负责人：全体，由部分三汇总）**
->
-> 1. Challenge 1：在框架下实现 FIFO、SJF 等其他调度算法，并设计用例定量比较。
-> 2. Challenge 2（不计成绩）：实现 Linux CFS。
+本次未实现 Challenge（两个 Challenge 均未做），这里说明思路：
+
+**Challenge 1（FIFO、SJF 等其他调度算法）**：在 lab6 的框架下，新增一种算法只需写一个新的 `struct sched_class` 实例。例如 FIFO 可以用链表实现"先来先服务"（`enqueue` 加队尾、`pick_next` 取队首、`proc_tick` 不做时间片抢占，进程一直运行到主动让出）；SJF 则需要记录每个进程的估计运行时间，`pick_next` 选最短任务。定量比较可用 `priority` 或自写用户程序统计各进程的 `acc`（累计执行次数）、完成时间、等待时间，比较吞吐量、响应时间与公平性。
+
+**Challenge 2（Linux CFS，不计成绩）**：CFS 的思路是给每个进程维护 `vruntime`（虚拟运行时间），每次选 vruntime 最小的进程，`enqueue`/`pick_next` 时按权重更新；可以用红黑树（或本实验的 `skew_heap`）做按 vruntime 排序的优先队列，并在 `proc_tick` 中根据时间片更新 vruntime 与 `need_resched`。框架同样不需要改动，只需替换调度类。
 
 ---
 
@@ -290,15 +436,50 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 **1. 本实验中重要的知识点，及与 OS 原理中对应知识点的关系**
 
-> **待填写（负责人：杨斯源）**：建议覆盖——调度器框架与策略解耦、时间片与抢占、就绪队列、优先级与公平性、Stride 的可控性、无符号溢出下的比较、优先队列。
+| 本实验中的知识点 | 对应 OS 原理中的知识点 | 含义、关系与差异 |
+|---|---|---|
+| `struct sched_class` 函数指针表 | 调度器与调度策略分离 | 原理讲"调度算法有多个、调度器框架通用"；本实验用函数指针表把 RR/Stride 封装成 `sched_class` 实例，`schedule()` 只调接口。**关系**：完全对应，相当于策略模式在 C 中的实现。 |
+| `run_queue` + `proc_list` | 就绪队列 | 原理中就绪队列只放可运行进程；本实验 `run_queue` 里也只放 RUNNABLE 进程，`proc_list` 仍保留全部进程用于父子关系与遍历。**差异**：单核只有一个全局 `rq`。 |
+| `time_slice` / `proc_tick` / `need_resched` | 时间片、时钟中断、抢占 | 原理讲时间片轮转让出 CPU；本实验时钟中断调用 `sched_class_proc_tick` 扣减时间片，归零置 `need_resched`，在 trap 返回路径上 `schedule()`。**差异**：内核线程不可抢占，`need_resched` 只在返回用户态时统一检查。 |
+| RR 调度算法 | 时间片轮转 | 一致：入队尾、取队首、时间片耗尽回队尾，每人机会均等。**差异**：没有优先级，各进程分到的时间相等。 |
+| Stride 调度（`pass = BIG_STRIDE / priority`、`stride += pass`） | 基于优先级的公平调度 | 原理讲"按权重分配 CPU"；本实验用 stride 累积与最小 stride 优先，长期时间与优先级成正比。**关系**：对应"比例共享/权重公平"类调度。 |
+| 优先级 `lab6_priority` 与 `lab6_set_priority` | 进程优先级 | 原理中优先级由调度器设定；本实验由用户进程通过系统调用 `SYS_lab6_set_priority` 设置，越大优先级越高（pass 越小）。 |
+| 斜堆 `skew_heap` 实现优先队列 | 优先队列 / 堆 | 原理讲堆/优先队列的 O(log n) 操作；本实验用 pskew heap 维护 stride 最小的进程，避免 O(n) 扫描。 |
+| 无符号溢出下的 stride 比较 | 整数溢出 / 比较器设计 | 原理一般不考虑回绕；本实验 `uint32_t stride` 会回绕，用 `(int32_t)(a - b)` 的符号比较——因为任意两 stride 之差不超过 `BIG_STRIDE = 0x7FFFFFFF`。 |
+| `wakeup_proc` 入队、`schedule` 出队 | 进程状态转换（就绪/运行） | 原理讲就绪 ↔ 运行转换；本实验 `wakeup_proc` 把 RUNNABLE 进程 `enqueue`，`schedule` `pick_next` 后 `dequeue`，`proc_run → switch_to` 完成切换。 |
 
 **2. OS 原理中很重要、但本实验没有对应上的知识点**
 
-> **待填写（负责人：杨斯源）**
+1. **多核（SMP）调度**：本实验只有单 Hart、一个全局 `rq` 和一个 `current`，没有每核就绪队列、负载均衡、核间中断（IPI）与 TLB shootdown。框架里虽然留了 `load_balance`/`get_proc` 的注释，但未实现。
+2. **优先级继承与实时调度**：只有 Stride 的静态优先级，没有 SCHED_FIFO/SCHED_RR 实时调度、优先级反转、优先级继承；优先级也只在 Stride 下生效（RR 完全忽略 `lab6_priority`）。
+3. **多级反馈队列与动态优先级**：没有根据进程行为动态调整优先级（如 MLFQ），优先级只在用户显式调用 `lab6_set_priority` 时改变。
+4. **睡眠/阻塞的完整机制**：只有 `do_wait`/`do_sleep` 式的 `PROC_SLEEPING` 与 `wakeup_proc`，没有信号量/互斥锁驱动的等待队列，也没有计时睡眠的定时器。
+5. **调度器的能耗/延迟权衡**：没有考虑 CPU 负载均衡、cache 亲和性、唤醒抢占等现代调度器特性。
+6. **CFS 等高级公平调度算法**：未实现 vruntime、红黑树、权重与 nice 值映射。
+7. **内核线程的抢占**：本实验内核线程不可抢占，`need_resched` 只在 trap 返回（用户态）时检查；没有内核抢占点（如 cond_resched）。
+8. **调度统计与调试接口**：没有 `/proc` 一类的调度统计、运行队列长度监控。
 
 ### AI 协作开发的经验
 
-> **待填写（负责人：杨斯源）**
+**1. 提示词要写清"框架接口"的语义，而不是只写算法名字。**
+
+实现 RR 时，只告诉 AI"实现时间片轮转调度"远远不够：`pick_next` 要不要出队？`init` 要不要设 `max_time_slice`？`enqueue` 对 `time_slice <= 0` 怎么处理？这些是框架与调度类之间的契约，测试也正是按这些断言检查的。把 `struct sched_class` 五个接口的 Pre/Post-Condition 和测试断言写进 `[SPECIFICATION]`，生成结果一次就对齐了。
+
+**2. 把 `sched_init()` 的切换写进提示词，否则系统仍跑 RR。**
+
+Stride 模块写完后，`priority` 程序的输出里却是 `RR_scheduler`——因为 `sched_init()` 里还指向 `default_sched_class`。提示词里必须明确"完成后要把 `sched_init()` 里的 `sched_class` 切换成 `stride_sched_class`"，并说明这是部分三的职责而非 Stride 模块本身。
+
+**3. 无符号溢出问题必须在提示词里点破。**
+
+`lab6_stride` 是 `uint32_t`，回绕后直接比较大小会选错进程。第一版生成结果就是直接比较；在 `[SPECIFICATION]` 里写明 `BIG_STRIDE = 0x7FFFFFFF` 和"用 `(int32_t)(a - b)` 的符号比较"之后才正确。这类"数学上成立、计算机上不成立"的细节，AI 不会主动想到，得由提示词给出。
+
+**4. 骨架的 `proc.c` 是整文件空壳，这是本次最大的"坑"。**
+
+lab6 的 `proc.c` 只保留了辅助函数；如果直接 `make`，几十个未定义符号会让人以为是自己写错了。提示词里应当先问清楚"哪些代码是框架提供的、哪些需要从 lab5 搬回"，把"整文件补回"作为独立的一步，再在它之上做 lab6 的 `alloc_proc` 更新。
+
+**5. 解析依赖要抓住 `default_sched.h` 这个接口。**
+
+`sched.c`、`default_sched.c`、`default_sched_stride.c` 三方通过 `default_sched.h` 里两个 `extern` 声明连接：`default_sched_class` 和 `stride_sched_class`。只要这两个符号存在且 `sched_class` 指向其一，框架就能工作。理解这一点后，"新增一种调度算法要改哪些地方"就一目了然：新增一个 `.c` + 在 `sched_init()` 里切换。
 
 ---
 

@@ -136,17 +136,48 @@
 
 ````markdown
 [PROMPT]
+在 `kern/schedule/sched.c` 中 `//lab6 function1-3 2412796` 的位置实现 lab6 版的 `schedule()`：不再自己遍历 `proc_list`，而是通过调度类接口完成"当前进程入队 → 选下一个 → 出队 → 切换"，并在 `sched_init()` 中把调度类切换为 `stride_sched_class`。
 
 [RELY]
+- `kern/schedule/sched.h`：`struct sched_class`、`struct run_queue`、`MAX_TIME_SLICE`、`sched_init/schedule/wakeup_proc/sched_class_proc_tick` 声明；
+- `kern/schedule/sched.c` 中框架已提供的静态内联函数：`sched_class_enqueue(proc)`（`proc != idleproc` 时才入队）、`sched_class_dequeue(proc)`、`sched_class_pick_next()`；
+- `kern/schedule/default_sched.h`：`extern struct sched_class default_sched_class; extern struct sched_class stride_sched_class;`；
+- `kern/process/proc.h`：`struct proc_struct` 的 `state`（`PROC_RUNNABLE`）、`need_resched`、`runs`、`context`；全局 `current`、`idleproc`；
+- `kern/process/proc.c` 的 `proc_run(struct proc_struct *proc)`：更新 `current`、切 `satp`、调用 `switch_to`；
+- `kern/sync/sync.h`：`local_intr_save(flag)` / `local_intr_restore(flag)`。
 
 [GUARANTEE]
+```c
+void schedule(void);
+// 并修改 sched_init() 中 sched_class 的赋值：default_sched_class -> stride_sched_class
+```
 
 [SPECIFICATION]
+## schedule
+**Pre-Condition**：`sched_class` 已指向有效的调度类，`rq` 已初始化，`current` 有效。
+**Post-Condition**：`current->need_resched` 已清 0；选出了下一个进程 `next`（找不到则为 `idleproc`）；`next->runs` 加 1；`next != current` 时已通过 `proc_run(next)` 完成切换；全程在关中断的临界区内。
+**Case 1**（`current->state == PROC_RUNNABLE`）：先 `sched_class_enqueue(current)` 把当前进程放回就绪队列。
+**Case 2**（`sched_class_pick_next()` 返回非 NULL）：调用 `sched_class_dequeue(next)` 把选中进程取出。
+**Case 3**（`pick_next` 返回 NULL，即没有可运行进程）：`next = idleproc`。
+**Case 4**（`next == current`）：只 `runs++`，不调用 `proc_run`。
+**Requirements**：
+- 不能沿用 lab5 的"遍历 `proc_list` 找 `PROC_RUNNABLE`"写法，必须调用 `sched_class_*` 接口；
+- `pick_next` 只选不出队，出队必须由 `schedule()` 调 `sched_class_dequeue(next)` 完成；
+- 入队/出队/切换整体放在 `local_intr_save` / `local_intr_restore` 之间。
+
+## sched_init 的调度类切换
+**Post-Condition**：`sched_class == &stride_sched_class`；`rq->max_time_slice == MAX_TIME_SLICE`；`sched_class->init(rq)` 已调用。
+**Requirements**：只改 `sched_class = &default_sched_class;` 这一行（改为 `&stride_sched_class`），保留 `cprintf("sched class: %s\n", sched_class->name);` 输出，启动时应打印 `sched class: stride_scheduler`。
 ````
 
 **生成的代码出了什么问题、怎么解决的：**
 
-> **待填写（负责人：杨斯源）**
+第一版直接沿用 lab5 的 `schedule()`（遍历 `proc_list` 找 `PROC_RUNNABLE`）——调度类根本没被调用，RR/Stride 的入队出队全部失效；`priority` 跑起来依然像 FIFO，且自测通过但整体行为不对。第二版按框架重写：
+
+1. **`current` 是否入队**取决于 `current->state == PROC_RUNNABLE`；`sched_class_enqueue()` 内部已对 `idleproc` 做了跳过，所以 idle 不会进队列。
+2. **`pick_next` 之后必须 `dequeue`**：`pick_next` 只选不出队（这是测试断言定的约定），若 `schedule()` 忘了出队，同一进程会被重复入队，`proc_num` 失控。
+3. **`next == NULL` 时退回 `idleproc`**，然后判断 `next != current` 才 `proc_run`，避免对当前进程自我切换。
+4. **`sched_init()` 的切换**：不把 `sched_class` 从 `default_sched_class` 改成 `stride_sched_class`，启动日志就仍是 `sched class: RR_scheduler`，`priority` 下各进程机会均等而不是按比例。
 
 ---
 
@@ -154,4 +185,5 @@
 
 | 轮次 | 提示词 | 出现的问题 | 如何修改提示词解决 |
 |------|--------|-----------|-------------------|
+| 2 | 部分三 提示词 0（`schedule()` 重写） | 沿用 lab5 的 `schedule()` 直接遍历 `proc_list`，调度类接口完全没被调用；`sched_init()` 忘记切到 `stride_sched_class`，`priority` 仍是 RR 输出 | 在 `[GUARANTEE]` / `[SPECIFICATION]` 中写明必须调用 `sched_class_enqueue/pick_next/dequeue`、`pick_next` 不出队、`next == NULL` 退回 `idleproc`、`next != current` 才切换，并把 `sched_init()` 的切换列为单独要求与验收点 |
 | 1 | 部分二 提示词 0/1 初版 | `pick_next` 按无符号直接比较 stride、缺 `priority==0` 保护；`enqueue` 断言 `run_link` 为空导致框架 mock 失败；`pick_next` 内出队与 `schedule()` 重复 | 在提示词里写入硬性要求："溢出用带符号差值比较 / 0 优先级按 1 / `pick_next` 不出队 / `enqueue` 不依赖 `list_init(run_link)` / `stride_init` 设置 `max_time_slice`" |
