@@ -170,6 +170,8 @@ proc->lab6_priority = 1;
 
 **验收：** 由 `make grade` 的 RR/Stride 调度器自测与 `priority` 程序间接验证（需部分一、部分三代码就绪）。
 
+**最终提示词：** 见 [`report/prompt.md`](./prompt.md) 第二节「提示词 0」；**实现迭代过程**见该节及 `prompt.md` 第四节第 3 条。
+
 **任务二：更新 `interrupt_handler()` 的时钟节拍**（`kern/trap/trap.c`）
 
 **负责人：** 2413628-黄乐仁
@@ -194,6 +196,8 @@ case IRQ_S_TIMER:
 - 不调用 `print_ticks()`：`DEBUG_GRADE` 下它会在第 `TICK_NUM`（100）个节拍 `panic("EOT: kernel seems ok.")`，约 1 s 就结束内核；而 `priority` 程序需要 `MAX_TIME = 2000ms`（约 200 个节拍），保留该调用会提前误杀测试（实测会缺 `all user-mode processes have quit.` 与 `init check memory pass.`）。`print_ticks()` 的函数定义保留，`IRQ_S_SOFT`、`IRQ_S_EXT`、default 分支与 lab3 的处理保持一致。
 
 **验收：** `make grade` 的 RR 自测与 `priority` 程序（整树结果见第五节）。
+
+**最终提示词：** 见 [`report/prompt.md`](./prompt.md) 第一节「提示词 0」；**实现迭代过程**见该节及 `prompt.md` 第四节第 1 条。
 
 **任务三：理解题**（报告分析，6 小问）
 
