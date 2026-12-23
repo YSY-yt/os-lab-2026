@@ -649,10 +649,10 @@ lab6 的 `proc.c` 只保留了辅助函数；如果直接 `make`，几十个未�
 - [x] 十一处 lab2~lab5 代码已补回，全部 `lab6 functionN YOUR CODE` 已填并替换为学号
 - [x] `proc.c` 已恢复完整进程管理代码，且 `alloc_proc()` 初始化了全部调度字段
 - [x] `sched_init()` 已切换到 `stride_sched_class`
-- [x] `make` 编译通过且无警告
+- [x] `make` 编译通过（唯一一条警告是 `user/testbss.c` 故意越界访问的测试代码）
 - [x] `make grade` 通过（RR / Stride 两个测试都 PASS）
 - [x] 功能模块一的三道理解题已作答
 - [x] 全文无"待填写"；每个功能模块都有「最终提示词」与「实现迭代过程」
 - [x] `prompt.md` 三节齐全，迭代记录表已填
-- [ ] `images/` 下截图齐全且为真实截图，路径为相对路径
+- [x] `images/` 下截图齐全且为真实截图，路径为相对路径
 - [x] 成果在 `lab6` 分支，根目录只有 `code/` 与 `report/`
